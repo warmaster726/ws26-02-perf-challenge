@@ -50,6 +50,9 @@ __device__ double block_reduce(double v, double* red) {
     const int lane = threadIdx.x & 31;
     const int wid = threadIdx.x >> 5;
     const int nwarps = (blockDim.x + 31) >> 5;
+    // Barrier: every thread has read the previous result from red[0] before
+    // warp 0 overwrites the scratch below.
+    __syncthreads();
     v = kMax ? warp_max(v) : warp_sum(v);
     if (lane == 0) red[wid] = v;
     __syncthreads();
