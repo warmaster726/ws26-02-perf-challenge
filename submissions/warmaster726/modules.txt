@@ -1,1 +1,2 @@
-pytorch/2.6-cu124
+python/3.12-sci
+cuda/12.4

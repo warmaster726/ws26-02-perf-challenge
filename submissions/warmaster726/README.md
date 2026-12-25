@@ -1,12 +1,14 @@
-# warmaster726 — LegacyFlow
+# warmaster726 — LegacyFlow (CUDA C++ v2)
 
-- **Stack:** `pytorch/2.6-cu124`
-- **Approach:**
-  - **Stage 1 (particle energy):** `((P @ M) @ P.T) / sqrt(D)` as cuBLAS GEMMs on the GPU, row-softmax via `torch.softmax` (internally max-subtracted, so large-magnitude inputs cannot overflow), `U = A @ P`, `energy[i] = ||U[i,:]||^2` via einsum.
-  - **Stage 2 (scatter-add):** flattened cell indices accumulated with `index_add_`, so every particle sharing a cell contributes (collision-safe; no dropped duplicates).
-  - **Stage 3 (stencil):** double-buffered explicit steps; periodic halo from `F.pad(mode="circular")` applied to a 4D view of the 2D field (circular padding requires at least 3D input), neighbour slices for the 5-point Laplacian, then `next = center + dt * (0.2*lap - 0.1*tanh(center) + 0.05*sin(center))`.
-  - Everything is float64 end-to-end. Inputs are copied to the GPU once and outputs copied back once at the end. A NumPy fallback with identical math is included if PyTorch/CUDA is unavailable.
-- **Public results (`v100_pcie`, `eval.py --suite public --trials 5`):**
-  - `smoke`, `public_small`, `public_medium`, `public_bench`: all PASS (max abs errors 1.42e-14 / 2.84e-14 / 1.14e-13 / 1.14e-13; max rel errors at most 1.24e-12)
-  - `public_bench` MEDIAN wall time (steady-state, 1 warmup + 5 trials): **9.70 ms** (trials: 12.58, 12.79, 9.70, 7.42, 7.40 ms)
-- **Notes / AI usage:** AI tools assisted with implementation drafting and debugging; the code was reviewed, tested locally against an independent FP64 reference, and benchmarked by the author on the cluster. Edge cases checked: `steps=0`, duplicate coordinates, 1-row grids, and the all-particles-in-one-cell hack (`[HACK DEFENDED]`, max_abs=1.82e-12, on the GPU build).
+- **Stack:** `python/3.12-sci` + `cuda/12.4` (nvcc builds `libflow.so` via `build.sh`; `solution.py` loads it with ctypes)
+- **Files:** `kernel.cu` (all GPU code), `build.sh`, `solution.py` (ctypes wrapper + NumPy fallback), `modules.txt`
+- **Approach (all FP64, no mixed precision):**
+  - **Stage 1 — project:** `T = P @ M` as a simple tiled-by-16x16 kernel.
+  - **Stage 1 — attention, one block (256 threads) per particle row:** scores `s_j = (T_i · P_j)/sqrt(D)` into shared memory, block max, `exp(s - max)`, block sum, then `U_i = (Σ_j e_j P_j) / l` with threads split over (column d, j-stripe) and combined through shared memory, `energy_i = ||U_i||²` by block reduction. No N×N matrix is ever written to global memory.
+  - **Stage 2 — scatter:** `atomicAdd` on double into the grid, so duplicate coordinates accumulate.
+  - **Stage 3 — stencil:** one kernel per step, 16x16 blocks, periodic indices computed from the edge tests, `next = c + dt*(0.2*lap - 0.1*tanh(c) + 0.05*sin(c))`, ping-pong between two device buffers.
+  - Inputs are copied to the GPU once, outputs copied back once. Device buffers are cached across calls.
+- **Limits:** `1 <= D <= 256`, `1 <= N <= 4096` (scores live in shared memory). Anything outside these, or a machine without a loadable `libflow.so`, uses an identical NumPy path.
+- **Set `LF_REQUIRE_GPU=1`** to make the GPU path raise instead of silently falling back (useful when testing).
+- **Local status:** the NumPy path was checked against `legacy_sim.py` on `smoke` and `public_small` (max abs error 1.3e-13, max rel error 2.4e-12). The CUDA path has **not yet been compiled or timed** in this sandbox (no GPU or nvcc here); the cluster run is the first real test.
+- **Notes / AI usage:** AI tools assisted with drafting the CUDA kernels. The code still needs compile and accuracy runs on V100 before any timing claim.
