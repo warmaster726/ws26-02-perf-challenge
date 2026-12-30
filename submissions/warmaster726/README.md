@@ -18,7 +18,19 @@
   - The same evaluator with `--suite public --trials 5`: all four public cases PASS.
   - Worst reported max abs error: `1.71e-13`; worst reported max rel error: `3.08e-12`.
   - `public_bench` median wall time: **3.13 ms** over five timed trials (3.09, 3.10, 3.63, 3.13, 3.17 ms).
-- **Baseline public results (`v100_pcie`, `eval.py --suite public --trials 5`, before the latest optimization pass):** all four public cases PASS; `public_bench` median **3.13 ms**.
-- **Post-optimization status:** the latest `kernel.cu` changes (large-N cuBLAS/global-score attention, warp-aggregated scatter, reciprocal scaling, tile/coefficient changes, and unrolling) require a fresh nvcc/cuBLAS build, CUDA correctness run, and timing comparison. No latency improvement is claimed until that run completes.
+- **Post-optimization V100 verification (user-reported, `slurm-cn01`, Tesla V100-PCIE-32GB, CUDA 12.4, 2026-12-30):**
+  - `build.sh` completed with nvcc 12.4; `LF_REQUIRE_GPU=1` was set for the demo, public, and custom large-`N` tests.
+  - Demo: `smoke` PASS (157.66 ms; max abs `7.11e-15`, max rel `1.96e-15`); `public_small` PASS (0.32 ms; max abs `3.91e-14`, max rel `1.47e-13`).
+  - Public suite: all four cases PASS.
+
+    | Case | Time (ms) | Max abs | Max rel |
+    | --- | ---: | ---: | ---: |
+    | `smoke` | 155.34 | 7.11e-15 | 1.96e-15 |
+    | `public_small` | 0.33 | 3.91e-14 | 1.47e-13 |
+    | `public_medium` | 0.38 | 1.71e-13 | 9.98e-13 |
+    | `public_bench` | 4.90 | 1.14e-13 | 4.91e-12 |
+
+  - `public_bench` timed trials: **3.16, 3.12, 3.55, 3.13, 3.16 ms**; median **3.16 ms**. The earlier baseline median was **3.13 ms**, so this run is 0.03 ms slower and does not demonstrate a public latency improvement.
+  - Custom large-`N` hotspot test (`N=4097`, `D=32`, `H=W=64`, `steps=2`, all particles at one cell), compared with the NumPy reference: **PASS**; max abs grid error `2.91e-11`, max abs energy error `1.28e-13`.
 - **Leaderboard status:** the official hidden large suite has not been run, so no official leaderboard latency is claimed. The public `public_bench` median is not the leaderboard metric: official scoring uses the median of three totals across the attention, diffusion, and hotspot workloads.
-- **Notes / AI usage:** AI tools assisted with drafting and optimizing the CUDA kernels. The baseline CUDA path was compiled, verified, and timed on a V100; post-optimization and hidden-suite verification remain pending.
+- **Notes / AI usage:** AI tools assisted with drafting and optimizing the CUDA kernels. The baseline and post-optimization CUDA paths were built, accuracy-checked, and timed on a V100 based on user-reported runs; official hidden-suite verification remains pending.
