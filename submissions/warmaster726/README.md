@@ -18,19 +18,28 @@
   - The same evaluator with `--suite public --trials 5`: all four public cases PASS.
   - Worst reported max abs error: `1.71e-13`; worst reported max rel error: `3.08e-12`.
   - `public_bench` median wall time: **3.13 ms** over five timed trials (3.09, 3.10, 3.63, 3.13, 3.17 ms).
-- **Post-optimization V100 verification (user-reported, `slurm-cn01`, Tesla V100-PCIE-32GB, CUDA 12.4, 2026-12-30):**
-  - `build.sh` completed with nvcc 12.4; `LF_REQUIRE_GPU=1` was set for the demo, public, and custom large-`N` tests.
-  - Demo: `smoke` PASS (157.66 ms; max abs `7.11e-15`, max rel `1.96e-15`); `public_small` PASS (0.32 ms; max abs `3.91e-14`, max rel `1.47e-13`).
+- **Post-optimization comprehensive V100 verification (user-reported):**
+  - Demo: `smoke` PASS (139.43 ms; max abs `7.11e-15`, max rel `1.96e-15`); `public_small` PASS (0.31 ms; max abs `3.91e-14`, max rel `1.47e-13`).
   - Public suite: all four cases PASS.
 
     | Case | Time (ms) | Max abs | Max rel |
     | --- | ---: | ---: | ---: |
-    | `smoke` | 155.34 | 7.11e-15 | 1.96e-15 |
-    | `public_small` | 0.33 | 3.91e-14 | 1.47e-13 |
+    | `smoke` | 127.40 | 7.11e-15 | 1.96e-15 |
+    | `public_small` | 0.32 | 3.91e-14 | 1.47e-13 |
     | `public_medium` | 0.38 | 1.71e-13 | 9.98e-13 |
-    | `public_bench` | 4.90 | 1.14e-13 | 4.91e-12 |
+    | `public_bench` | 4.85 | 1.14e-13 | 4.91e-12 |
 
-  - `public_bench` timed trials: **3.16, 3.12, 3.55, 3.13, 3.16 ms**; median **3.16 ms**. The earlier baseline median was **3.13 ms**, so this run is 0.03 ms slower and does not demonstrate a public latency improvement.
-  - Custom large-`N` hotspot test (`N=4097`, `D=32`, `H=W=64`, `steps=2`, all particles at one cell), compared with the NumPy reference: **PASS**; max abs grid error `2.91e-11`, max abs energy error `1.28e-13`.
-- **Leaderboard status:** the official hidden large suite has not been run, so no official leaderboard latency is claimed. The public `public_bench` median is not the leaderboard metric: official scoring uses the median of three totals across the attention, diffusion, and hotspot workloads.
+  - `public_bench` timed trials: **3.07, 3.02, 3.48, 3.11, 3.12 ms**; median **3.11 ms**. The earlier baseline median was **3.13 ms**, and the previous optimization run was **3.16 ms**. This run is 0.02 ms below baseline, but the small difference does not establish a robust speedup.
+  - Hack counterexample: `[HACK DEFENDED]`; max abs `2.91e-11`, max rel `6.66e-15`.
+  - Additional correctness: all six cases PASS (`N=1,D=1`; `N=17,D=1`; `N=17,D=256`; `N=3,D=2,H=W=1`; `N=2048,D=64`; and `N=4097,D=32` hotspot). The largest reported additional-case max abs error was `1.455e-11`; all were within the required tolerance.
+  - Synthetic pre-benchmark (not official hidden workloads), with one warmup and three fresh trials:
+
+    | Trial | Attention (ms) | Diffusion (ms) | Hotspot (ms) | Total (ms) |
+    | --- | ---: | ---: | ---: | ---: |
+    | 1 | 2.374 | 2.404 | 1.902 | 6.680 |
+    | 2 | 2.411 | 2.425 | 1.886 | 6.722 |
+    | 3 | 2.376 | 2.363 | 1.841 | 6.581 |
+
+    Median of the three regime-total sums: **6.67994 ms**.
+- **Leaderboard status:** the official hidden large suite has not been run, so no official leaderboard latency is claimed. The public `public_bench` median is not the leaderboard metric: official scoring uses the median of three totals across the attention, diffusion, and hotspot workloads. The synthetic pre-benchmark above uses different workloads and is not an official score.
 - **Notes / AI usage:** AI tools assisted with drafting and optimizing the CUDA kernels. The baseline and post-optimization CUDA paths were built, accuracy-checked, and timed on a V100 based on user-reported runs; official hidden-suite verification remains pending.
