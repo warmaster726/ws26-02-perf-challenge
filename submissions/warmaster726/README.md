@@ -1,19 +1,24 @@
 # warmaster726 — LegacyFlow (CUDA C++ v2)
 
-- **Stack:** `python/3.12-sci` + `cuda/12.4` (nvcc builds `libflow.so` via `build.sh`; `solution.py` loads it with ctypes)
+- **Stack:** `python/3.12-sci` + `cuda/12.4` (nvcc builds `libflow.so` via `build.sh`, linking cuBLAS; `solution.py` loads it with ctypes)
 - **Files:** `kernel.cu` (all GPU code), `build.sh`, `solution.py` (ctypes wrapper + NumPy fallback), `modules.txt`
 - **Approach (all FP64, no mixed precision):**
-  - **Stage 1 — project:** `T = P @ M` as a simple tiled-by-16x16 kernel.
-  - **Stage 1 — attention, one block (256 threads) per particle row:** scores `s_j = (T_i · P_j)/sqrt(D)` into shared memory, block max, `exp(s - max)`, block sum, then `U_i = (Σ_j e_j P_j) / l` with threads split over (column d, j-stripe) and combined through shared memory, `energy_i = ||U_i||²` by block reduction. No N×N matrix is ever written to global memory.
-  - **Stage 2 — scatter:** `atomicAdd` on double into the grid, so duplicate coordinates accumulate.
-  - **Stage 3 — stencil:** one kernel per step, 16x16 blocks, periodic indices computed from the edge tests, `next = c + dt*(0.2*lap - 0.1*tanh(c) + 0.05*sin(c))`, ping-pong between two device buffers.
+  - **Stage 1 — project:** `T = P @ M` with 32x8 tiles, read-only loads, and loop unrolling.
+  - **Stage 1 — attention, one block (256 threads) per particle row:** scores `s_j = (T_i · P_j)/sqrt(D)` into shared memory, block max, `exp(s - max)`, block sum, then `U_i = (Σ_j e_j P_j) / l` with threads split over (column d, j-stripe) and combined through shared memory, `energy_i = ||U_i||²` by block reduction. The reciprocal scale is computed once on the host; no N×N matrix is written to global memory for the fused path.
+  - **Stage 1 — large-N/high-work path:** FP64 cuBLAS DGEMMs compute projection, scores, and weighted sums using a cached global N×N score/weight buffer; custom kernels perform row softmax and final energy reduction. It is selected for `N > 4096` or substantial `N*D` workloads with `D >= 32`, avoiding shared-memory overflow and the NumPy fallback for larger particle counts.
+  - **Stage 2 — scatter:** scalar double `atomicAdd` for small cases; for larger grids, equal cell indices are aggregated within each warp before one atomic per distinct cell, retaining a scalar fallback for very large flat grids.
+  - **Stage 3 — stencil:** one kernel per step with 32x8 tiles, host-precomputed `dt` coefficients, periodic edge tests, and ping-pong between two device buffers.
   - Inputs are copied to the GPU once, outputs copied back once. Device buffers are cached across calls.
-- **Limits:** `1 <= D <= 256`, `1 <= N <= 4096` (scores live in shared memory). Anything outside these, or a machine without a loadable `libflow.so`, uses an identical NumPy path.
+- **Limits:** `1 <= D <= 256`, `1 <= N <= 16384`. Small/medium workloads use the fused shared-memory path; `N > 4096` or substantial `N*D` workloads with `D >= 32` use the cached global-score/cuBLAS path. Anything outside these limits, or a machine without a loadable `libflow.so`, uses an identical NumPy path.
 - **Set `LF_REQUIRE_GPU=1`** to make the GPU path raise instead of silently falling back (useful when testing).
-- **Checks so far (no GPU in the author's sandbox):**
-  - Layout checker (`.github/check_submission.py`) passes; no PyTorch in this folder; root files untouched.
-  - `kernel.cu` parses with zero semantic errors under CUDA mode (libclang, sm_70 target, with stub CUDA builtins). This is **not** a full nvcc compile.
-  - NumPy fallback matches `legacy_sim.py` on `smoke` and `public_small` (max abs error 1.3e-13, max rel error 2.4e-12).
-  - **Not yet done:** compilation with nvcc, CUDA-path accuracy, and timing. These need a V100 compute node.
-- **Public results (`v100_pcie`, `eval.py --suite public --trials 5`):** pending the cluster run.
-- **Notes / AI usage:** AI tools assisted with drafting the CUDA kernels. The code must be compiled, verified and timed on the cluster before any performance claim is made.
+- **Earlier sandbox checks:** NumPy fallback matched `legacy_sim.py` on `smoke` and `public_small` (max abs error 1.3e-13, max rel error 2.4e-12). A libclang parse check also passed, but that was not a substitute for an nvcc build or CUDA execution.
+- **Baseline V100 verification before the latest optimization pass (Tesla V100-PCIE-32GB, CUDA 12.4, 2026-12-30):**
+  - `build.sh` completed successfully with `nvcc`.
+  - `LF_REQUIRE_GPU=1 python3 eval.py --solution submissions/warmaster726/solution.py --suite demo`: `smoke` and `public_small` PASS.
+  - The same evaluator with `--suite public --trials 5`: all four public cases PASS.
+  - Worst reported max abs error: `1.71e-13`; worst reported max rel error: `3.08e-12`.
+  - `public_bench` median wall time: **3.13 ms** over five timed trials (3.09, 3.10, 3.63, 3.13, 3.17 ms).
+- **Baseline public results (`v100_pcie`, `eval.py --suite public --trials 5`, before the latest optimization pass):** all four public cases PASS; `public_bench` median **3.13 ms**.
+- **Post-optimization status:** the latest `kernel.cu` changes (large-N cuBLAS/global-score attention, warp-aggregated scatter, reciprocal scaling, tile/coefficient changes, and unrolling) require a fresh nvcc/cuBLAS build, CUDA correctness run, and timing comparison. No latency improvement is claimed until that run completes.
+- **Leaderboard status:** the official hidden large suite has not been run, so no official leaderboard latency is claimed. The public `public_bench` median is not the leaderboard metric: official scoring uses the median of three totals across the attention, diffusion, and hotspot workloads.
+- **Notes / AI usage:** AI tools assisted with drafting and optimizing the CUDA kernels. The baseline CUDA path was compiled, verified, and timed on a V100; post-optimization and hidden-suite verification remain pending.
