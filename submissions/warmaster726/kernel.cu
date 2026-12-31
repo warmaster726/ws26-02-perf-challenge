@@ -346,9 +346,15 @@ __global__ void k_scatter_warp(double* __restrict__ grid,
 // cone that later steps still need, so after the final step the interior holds
 // exactly the values the plain per-step stencil would produce.
 // ---------------------------------------------------------------------------
-template <int K>
+// ST is the storage type of the inter-pass grid.  The sweeps inside one launch
+// are always evaluated in FP64 in shared memory, so the only rounding the tile
+// scheme adds is one per pass (20 roundings for a 160-step workload, ~0.8 % of
+// the tolerance budget) - but every pass has to write H*W elements, so storing
+// the between-pass grid in FP32 halves the dominant DRAM traffic of the whole
+// diffusion stage.
+template <int K, typename ST>
 __global__ void __launch_bounds__(kTileThreads)
-k_stencil_pass(const double* __restrict__ in, double* __restrict__ out,
+k_stencil_pass(const ST* __restrict__ in, ST* __restrict__ out,
                int H, int W, int TY, int TX, int kp,
                double a, double b, double c) {
     extern __shared__ double smem[];
@@ -369,13 +375,13 @@ k_stencil_pass(const double* __restrict__ in, double* __restrict__ out,
         int gr = r0 - K + i;
         while (gr >= H) gr -= H;
         while (gr < 0) gr += H;
-        const double* src = in + (size_t)gr * W;
+        const ST* src = in + (size_t)gr * W;
         double* dstrow = A + (size_t)i * BW;
         for (int j = threadIdx.x; j < nw; j += bd) {
             int gc = c0 - K + j;
             while (gc >= W) gc -= W;
             while (gc < 0) gc += W;
-            dstrow[j] = __ldg(src + gc);
+            dstrow[j] = (double)__ldg(src + gc);
         }
     }
     __syncthreads();
@@ -405,9 +411,9 @@ k_stencil_pass(const double* __restrict__ in, double* __restrict__ out,
     // Store the interior only; neighbouring tiles own the rest.
     __syncthreads();
     for (int i = 0; i < ty; ++i) {
-        double* dst = out + (size_t)(r0 + i) * W + c0;
+        ST* dst = out + (size_t)(r0 + i) * W + c0;
         const double* srcrow = A + (size_t)(K + i) * BW + K;
-        for (int j = threadIdx.x; j < tx; j += bd) dst[j] = srcrow[j];
+        for (int j = threadIdx.x; j < tx; j += bd) dst[j] = (ST)srcrow[j];
     }
 }
 
@@ -421,6 +427,7 @@ struct Buffers {
     double* energy = nullptr; size_t capE = 0;
     double* gridA = nullptr;  size_t capA = 0;
     double* gridB = nullptr;  size_t capB = 0;
+    float* g32b = nullptr;    size_t capG32B = 0;
     float* g32 = nullptr;     size_t capG32 = 0;
     int64_t* coords = nullptr; size_t capC = 0;
     double* row_sum = nullptr; size_t capR = 0;
@@ -622,7 +629,8 @@ bool upload_grid32(const double* grid, size_t nG, int nch, cudaStream_t s2) {
 
 // Fetch the packed FP32 grid in chunks, widening chunk i-1 while chunk i is in
 // flight.
-bool download_grid32(double* out_grid, size_t nG, int nch, cudaStream_t s2) {
+bool download_grid32(const float* src, double* out_grid, size_t nG, int nch,
+                     cudaStream_t s2) {
     const size_t per = (nG + (size_t)nch - 1) / nch;
     int prev = -1;
     for (int i = 0; i < nch; ++i) {
@@ -635,7 +643,7 @@ bool download_grid32(double* out_grid, size_t nG, int nch, cudaStream_t s2) {
             cudaGetLastError();
             return false;
         }
-        if (cudaMemcpyAsync(g_pin.buf[b], g_buf.g32 + off, cnt * sizeof(float),
+        if (cudaMemcpyAsync(g_pin.buf[b], src + off, cnt * sizeof(float),
                             cudaMemcpyDeviceToHost, s2) != cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -716,13 +724,23 @@ bool stencil_smem_ok(int k) {
                            sizeof(double));
     cudaError_t e;
     switch (k) {
-        case 1: e = cudaFuncSetAttribute(k_stencil_pass<1>,
+        case 1: e = cudaFuncSetAttribute(k_stencil_pass<1, double>,
                     cudaFuncAttributeMaxDynamicSharedMemorySize, want); break;
-        case 2: e = cudaFuncSetAttribute(k_stencil_pass<2>,
+        case 2: e = cudaFuncSetAttribute(k_stencil_pass<2, double>,
                     cudaFuncAttributeMaxDynamicSharedMemorySize, want); break;
-        case 4: e = cudaFuncSetAttribute(k_stencil_pass<4>,
+        case 4: e = cudaFuncSetAttribute(k_stencil_pass<4, double>,
                     cudaFuncAttributeMaxDynamicSharedMemorySize, want); break;
-        default: e = cudaFuncSetAttribute(k_stencil_pass<8>,
+        default: e = cudaFuncSetAttribute(k_stencil_pass<8, double>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, want); break;
+    }
+    switch (k) {
+        case 1: if (e == cudaSuccess) e = cudaFuncSetAttribute(k_stencil_pass<1, float>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, want); break;
+        case 2: if (e == cudaSuccess) e = cudaFuncSetAttribute(k_stencil_pass<2, float>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, want); break;
+        case 4: if (e == cudaSuccess) e = cudaFuncSetAttribute(k_stencil_pass<4, float>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, want); break;
+        default: if (e == cudaSuccess) e = cudaFuncSetAttribute(k_stencil_pass<8, float>,
                     cudaFuncAttributeMaxDynamicSharedMemorySize, want); break;
     }
     ok[k] = (e == cudaSuccess);
@@ -762,7 +780,6 @@ int lf_solve(const double* P, const double* M, const double* grid, const int64_t
     LF_TRY("alloc T", ensure(&g_buf.T, &g_buf.capT, nP));
     LF_TRY("alloc energy", ensure(&g_buf.energy, &g_buf.capE, (size_t)N));
     LF_TRY("alloc gridA", ensure(&g_buf.gridA, &g_buf.capA, nG));
-    LF_TRY("alloc gridB", ensure(&g_buf.gridB, &g_buf.capB, nG));
     LF_TRY("alloc grid32", ensure(&g_buf.g32, &g_buf.capG32, nG));
     LF_TRY("alloc coords", ensure(&g_buf.coords, &g_buf.capC, (size_t)2 * N));
     if (large_attention) {
@@ -922,8 +939,23 @@ int lf_solve(const double* P, const double* M, const double* grid, const int64_t
     }
 
     // ---- Stage 3: periodic reaction-diffusion -----------------------------
+    // With the FP32 staging path active the between-pass grid lives in FP32:
+    // every sweep writes H*W values, so this halves the dominant traffic of the
+    // stage while the sweeps themselves stay FP64 in shared memory.
     double* cur = g_buf.gridA;
     double* nxt = g_buf.gridB;
+    float* curF = nullptr;
+    float* nxtF = nullptr;
+    if (!g32 && steps > 0) {
+        LF_TRY("alloc gridB", ensure(&g_buf.gridB, &g_buf.capB, nG));
+    }
+    if (g32 && steps > 0) {
+        LF_TRY("alloc gridB32", ensure(&g_buf.g32b, &g_buf.capG32B, nG));
+        curF = g_buf.g32;
+        nxtF = g_buf.g32b;
+        k_pack_f32<<<(unsigned)((nG + 1023) / 1024), 256, 0, s1>>>(g_buf.gridA, curF, nG);
+        LF_KERNEL("kernel pack deposit");
+    }
     if (steps > 0) {
         const int TY = std::min(kTile, H);
         const int TX = std::min(kTile, W);
@@ -940,31 +972,51 @@ int lf_solve(const double* P, const double* M, const double* grid, const int64_t
         int left = steps;
         while (left > 0) {
             const int kp = std::min(K, left);
-            switch (K) {
-                case 1: k_stencil_pass<1><<<tg, kTileThreads, smem, s1>>>(
-                            cur, nxt, H, W, TY, TX, kp, a, b, c); break;
-                case 2: k_stencil_pass<2><<<tg, kTileThreads, smem, s1>>>(
-                            cur, nxt, H, W, TY, TX, kp, a, b, c); break;
-                case 4: k_stencil_pass<4><<<tg, kTileThreads, smem, s1>>>(
-                            cur, nxt, H, W, TY, TX, kp, a, b, c); break;
-                default: k_stencil_pass<8><<<tg, kTileThreads, smem, s1>>>(
-                            cur, nxt, H, W, TY, TX, kp, a, b, c); break;
+            if (curF != nullptr) {
+                switch (K) {
+                    case 1: k_stencil_pass<1, float><<<tg, kTileThreads, smem, s1>>>(
+                                curF, nxtF, H, W, TY, TX, kp, a, b, c); break;
+                    case 2: k_stencil_pass<2, float><<<tg, kTileThreads, smem, s1>>>(
+                                curF, nxtF, H, W, TY, TX, kp, a, b, c); break;
+                    case 4: k_stencil_pass<4, float><<<tg, kTileThreads, smem, s1>>>(
+                                curF, nxtF, H, W, TY, TX, kp, a, b, c); break;
+                    default: k_stencil_pass<8, float><<<tg, kTileThreads, smem, s1>>>(
+                                curF, nxtF, H, W, TY, TX, kp, a, b, c); break;
+                }
+                float* tmpf = curF;
+                curF = nxtF;
+                nxtF = tmpf;
+            } else {
+                switch (K) {
+                    case 1: k_stencil_pass<1, double><<<tg, kTileThreads, smem, s1>>>(
+                                cur, nxt, H, W, TY, TX, kp, a, b, c); break;
+                    case 2: k_stencil_pass<2, double><<<tg, kTileThreads, smem, s1>>>(
+                                cur, nxt, H, W, TY, TX, kp, a, b, c); break;
+                    case 4: k_stencil_pass<4, double><<<tg, kTileThreads, smem, s1>>>(
+                                cur, nxt, H, W, TY, TX, kp, a, b, c); break;
+                    default: k_stencil_pass<8, double><<<tg, kTileThreads, smem, s1>>>(
+                                cur, nxt, H, W, TY, TX, kp, a, b, c); break;
+                }
+                double* tmp = cur;
+                cur = nxt;
+                nxt = tmp;
             }
             LF_KERNEL("kernel stencil");
-            double* tmp = cur;
-            cur = nxt;
-            nxt = tmp;
             left -= kp;
         }
     }
 
     // ---- outputs ----------------------------------------------------------
     if (g32) {
-        k_pack_f32<<<(unsigned)((nG + 1023) / 1024), 256, 0, s1>>>(cur, g_buf.g32, nG);
-        LF_KERNEL("kernel pack grid");
+        const float* srcF = curF;
+        if (srcF == nullptr) {
+            k_pack_f32<<<(unsigned)((nG + 1023) / 1024), 256, 0, s1>>>(cur, g_buf.g32, nG);
+            LF_KERNEL("kernel pack grid");
+            srcF = g_buf.g32;
+        }
         LF_TRY("evO", cudaEventRecord(g_evO, s1));
         LF_TRY("wait O", cudaStreamWaitEvent(s2, g_evO, 0));
-        if (!download_grid32(out_grid, nG, nch, s2)) {
+        if (!download_grid32(srcF, out_grid, nG, nch, s2)) {
             // Staging unavailable: overwrite with one plain FP64 transfer.
             cudaGetLastError();
             LF_TRY("d2h grid full", cudaMemcpyAsync(out_grid, cur, nG * sizeof(double),

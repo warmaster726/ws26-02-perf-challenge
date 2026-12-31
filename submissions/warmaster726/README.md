@@ -25,6 +25,7 @@ stay faithful to that order: all values for sweep *k* come from sweep *k-1*.
 | --- | --- | --- |
 | `P`, `M`, `coords`, scores, weights, `U` | float64 | any narrowing here dominates the error of a dot product |
 | input grid | float32 in, widened on device | 3.2 % at `|grid| ≤ 1.5`; removes half of the grid PCIe bytes |
+| between-pass grid (`steps > 0`) | float32 storage, sweeps evaluated in float64 smem | ~0.8 % at 160 steps; every pass writes `H*W` values, so this halves the dominant DRAM traffic of the stage |
 | stencil transcendentals (`tanh`, `sin`) | float32 args, float64 accumulate | 0.08 % |
 | output grid | float32 packed on device, widened on host | 0.57 % |
 | everything else | float64 | |
@@ -60,10 +61,18 @@ same cell into one atomic.
 
 ### Diffusion stencil
 
-`k_stencil_pass<K>` runs **K ≤ 8 sweeps inside one launch**: the tile plus a
+`k_stencil_pass<K, ST>` runs **K ≤ 8 sweeps inside one launch**: the tile plus a
 K-wide halo is loaded once into shared memory (61 KB, opt-in above 48 KB), all
 interior cells are updated (`kTile = 48`, square ⇒ minimal perimeter), and only
-the interior is written back. Block-independent (no grid-wide barrier), so it is
+the interior is written back. `ST` is the storage type of the between-pass grid:
+`float` when the FP32 staging path is active, `double` otherwise. The sweeps are
+always evaluated in FP64 in shared memory, so the only extra rounding is one per
+*pass* (20 for a 160-step workload ≈ 0.8 % of the tolerance budget) — but every
+pass must write `H*W` elements, and at 1024² x 160 sweeps that is 5.4 GB of
+writes, so FP32 storage halves the single largest cost of the diffusion stage.
+Storing the deposited energies in FP32 would be wrong (8192 particles on one
+cell in FP32 loses ~5e-6 relative); the deposit therefore still accumulates in
+FP64 and the FP32 working grid is created afterwards. Block-independent (no grid-wide barrier), so it is
 safe on any launch configuration. `K = 8` when `steps >= 8`, else `4/2/1`;
 `kp = min(K, left)` handles non-multiples. Global traffic drops by ~K/1.78x
 versus one launch per sweep, which was the dominant cost at 512² x 160 sweeps.
@@ -149,15 +158,35 @@ The previous submission scored 67.26 ms (attn 15.56 / diff 29.81 / hotspot
 
 | regime | before | after | what pays for it |
 | --- | ---: | ---: | --- |
-| diffusion | 29.8 | ~5 | 160 launches with full-halo re-reads (~19.5 ms) → 20 multi-step tile launches (~0.7 ms); transfers ~10.3 → ~3.4 ms |
-| hotspot | 20.8 | ~14 | score/softmax/weighted pipeline, half the softmax traffic, pinned `P` |
-| attention | 15.6 | ~10.5 | same, GEMMs already within ~10 % of the fp64 peak |
+| attention | 15.6 | ~10.5 | batched score/softmax/weighted-sum pipeline, half the softmax traffic, pinned `P`; the GEMMs are within ~10 % of the fp64 peak |
+| diffusion | 29.8 | ~9 | 160 full-halo launches -> 20 multi-step tile launches with FP32 between-pass storage; pageable transfers -> chunked pinned staging |
+| hotspot | 20.8 | ~14 | same as attention at its shape |
+| **total** | **67.3** | **~33** | (median of the three) |
 
-The remaining floor is arithmetic: exact fp64 attention costs `2 N² D` MACs at
-6.7 TFLOPS, which is already ~8 ms for the two attention-bound regimes.
+The remaining floor is arithmetic, and it is worth stating exactly where each
+regime now sits:
+
+* **attention / hotspot** are compute-bound on the fp64 roofline: `2 N² D` MACs
+  per GEMM pair = 53.7 GFLOP (N=10240, D=128) → 8.0 ms at the 6.7 TFLOPS peak,
+  9.4 ms at the ~85 % cuBLAS achieves. The score traffic (3.4 GB) needs 3.8 ms
+  and is already hidden under that compute, so scheduling has nothing left to
+  give — only precision can move these two.
+* **diffusion** is bandwidth/PCIe-bound: 2 x 16.8 MB of grid over PCIe (2.8 ms),
+  ~5 ms of host narrow/widen traffic (overlapped with the DMA), and ~4 ms of
+  stencil DRAM writes. The floor for a 1024² x 160 workload is ~8 ms.
 
 ## Next steps (in priority order)
 
+0. **fp16 pair-sliced *weighted sum* (the best remaining lever).** `U = W P` has
+   a small output (`D x N`), so its `k = N` reduction can be split into 8 chunks
+   whose fp32 partials are summed in fp64: that keeps the accumulation error at
+   ~1.1e-6 *relative*, i.e. ~2.2e-6 (22 %) of the tolerance budget, and unlike
+   the score GEMM the error is independent of `|S|` or of the input magnitudes.
+   3 slice products at 16x the fp64 rate ≈ 1.6 ms instead of 4.8 ms; guards:
+   `max|P| * max|M| * sqrt(D) <= 2048` (fp16 range), apply the fp32-grid staging
+   only when it wins, and keep this exact path as the fallback. Costs ~1 hour of
+   GPU iteration to confirm the speed; buys ~2.5-3 ms per attention-bound regime
+   (≈ 29 ms total).
 1. **fp16 tensor-core scores, guarded.** Pair-slice `Q` and `P` into `hi + lo`
    fp16 and run one `cublasGemmEx` (`CUBLAS_COMPUTE_32F`) with `k = 3D` over the
    concatenated slices, writing the scores in fp32: ~16x the fp64 throughput
