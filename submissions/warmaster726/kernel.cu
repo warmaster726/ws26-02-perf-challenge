@@ -36,7 +36,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #if defined(_OPENMP)
@@ -64,6 +66,28 @@ cudaStream_t g_s2 = nullptr;   // transfer stream
 cudaEvent_t g_evG = nullptr;   // grid staging DMA done
 cudaEvent_t g_evE = nullptr;   // energy ready
 cudaEvent_t g_evO = nullptr;   // packed output ready
+
+// Optional stage profiler (LF_PROFILE=1).  Compiles to a predictable branch when
+// unused and changes nothing about the computation.
+bool g_prof = false;
+bool g_prof_init = false;
+cudaEvent_t g_pe[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+int g_prof_n = 0;
+double g_host_narrow_s = 0.0;
+double g_host_widen_s = 0.0;
+
+void prof_mark(int i, cudaStream_t s) {
+    if (g_prof) cudaEventRecord(g_pe[i], s);
+}
+
+double now_s() {
+#if defined(_OPENMP)
+    return omp_get_wtime();
+#else
+    return (double)std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count() * 1e-9;
+#endif
+}
 constexpr int kAttnBatches = 4;
 cudaEvent_t g_evS[kAttnBatches] = {nullptr, nullptr, nullptr, nullptr};  // scores block done
 cudaEvent_t g_evW[kAttnBatches] = {nullptr, nullptr, nullptr, nullptr};  // softmax block done
@@ -602,6 +626,7 @@ void widen(const float* src, double* dst, size_t n) {
 // Narrow + upload the grid in chunks; returns false (caller falls back to a
 // single FP64 copy) if a value is outside the FP32 range or staging fails.
 bool upload_grid32(const double* grid, size_t nG, int nch, cudaStream_t s2) {
+    const double t0 = g_prof ? now_s() : 0.0;
     const size_t per = (nG + (size_t)nch - 1) / nch;
     for (int i = 0; i < nch; ++i) {
         const size_t off = (size_t)i * per;
@@ -624,6 +649,7 @@ bool upload_grid32(const double* grid, size_t nG, int nch, cudaStream_t s2) {
             return false;
         }
     }
+    if (g_prof) g_host_narrow_s += now_s() - t0;
     return true;
 }
 
@@ -631,6 +657,7 @@ bool upload_grid32(const double* grid, size_t nG, int nch, cudaStream_t s2) {
 // flight.
 bool download_grid32(const float* src, double* out_grid, size_t nG, int nch,
                      cudaStream_t s2) {
+    const double t0 = g_prof ? now_s() : 0.0;
     const size_t per = (nG + (size_t)nch - 1) / nch;
     int prev = -1;
     for (int i = 0; i < nch; ++i) {
@@ -674,6 +701,7 @@ bool download_grid32(const float* src, double* out_grid, size_t nG, int nch,
         }
         widen(g_pin.buf[pb], out_grid + poff, pcnt);
     }
+    if (g_prof) g_host_widen_s += now_s() - t0;
     return true;
 }
 
@@ -708,6 +736,18 @@ bool ensure_runtime() {
         }
         g_s1 = s1;
         g_s2 = s2;
+    }
+    if (!g_prof_init) {
+        g_prof_init = true;
+        const char* pe = std::getenv("LF_PROFILE");
+        if (pe != nullptr && pe[0] != '0') {
+            bool ok = true;
+            for (int i = 0; i < 8; ++i) {
+                if (cudaEventCreate(&g_pe[i]) != cudaSuccess) ok = false;
+            }
+            g_prof = ok;
+            if (!ok) cudaGetLastError();
+        }
     }
     ready = true;
     return true;
@@ -774,6 +814,10 @@ int lf_solve(const double* P, const double* M, const double* grid, const int64_t
     const size_t nG = (size_t)H * W;
     const bool large_attention = N > kFusedN ||
         ((size_t)N * (size_t)D >= kGlobalWork && D >= 32);
+    const double t_start = g_prof ? now_s() : 0.0;
+    g_host_narrow_s = 0.0;
+    g_host_widen_s = 0.0;
+    prof_mark(0, s1);
 
     LF_TRY("alloc P", ensure(&g_buf.P, &g_buf.capP, nP));
     LF_TRY("alloc M", ensure(&g_buf.M, &g_buf.capM, nM));
@@ -819,6 +863,7 @@ int lf_solve(const double* P, const double* M, const double* grid, const int64_t
                                            cudaMemcpyHostToDevice, s2));
         LF_TRY("evG", cudaEventRecord(g_evG, s2));
     }
+    prof_mark(1, s2);
 
     // ---- Stage 1: attention energy ---------------------------------------
     if (large_attention) {
@@ -857,6 +902,7 @@ int lf_solve(const double* P, const double* M, const double* grid, const int64_t
             LF_TRY("evS", cudaEventRecord(g_evS[b], s1));
         }
 
+        prof_mark(2, s1);
         const size_t red_bytes = 32 * sizeof(double);
         // VPT covers the row length (the kernel touches tid + k*kSoftThreads),
         // independent of how rows are batched.
@@ -898,6 +944,7 @@ int lf_solve(const double* P, const double* M, const double* grid, const int64_t
                 &alpha, g_buf.P, D, g_buf.S + (size_t)r0 * N, N, &beta,
                 g_buf.T + (size_t)r0 * D, D));
         }
+        prof_mark(3, s1);
         k_finish_energy<<<N, kBlock, red_bytes, s1>>>(g_buf.T, g_buf.row_sum,
                                                       g_buf.energy, D);
         LF_KERNEL("kernel energy");
@@ -936,6 +983,7 @@ int lf_solve(const double* P, const double* M, const double* grid, const int64_t
                                                    g_buf.energy, N, W);
         }
         LF_KERNEL("kernel scatter");
+        prof_mark(4, s1);
     }
 
     // ---- Stage 3: periodic reaction-diffusion -----------------------------
@@ -1006,6 +1054,8 @@ int lf_solve(const double* P, const double* M, const double* grid, const int64_t
         }
     }
 
+    prof_mark(5, s1);
+
     // ---- outputs ----------------------------------------------------------
     if (g32) {
         const float* srcF = curF;
@@ -1016,6 +1066,7 @@ int lf_solve(const double* P, const double* M, const double* grid, const int64_t
         }
         LF_TRY("evO", cudaEventRecord(g_evO, s1));
         LF_TRY("wait O", cudaStreamWaitEvent(s2, g_evO, 0));
+        prof_mark(6, s1);
         if (!download_grid32(srcF, out_grid, nG, nch, s2)) {
             // Staging unavailable: overwrite with one plain FP64 transfer.
             cudaGetLastError();
@@ -1031,6 +1082,27 @@ int lf_solve(const double* P, const double* M, const double* grid, const int64_t
                                            cudaMemcpyDeviceToHost, s2));
         LF_TRY("sync s2", cudaStreamSynchronize(s2));
         LF_TRY("sync s1", cudaStreamSynchronize(s1));
+    }
+    if (g_prof) {
+        cudaStreamSynchronize(s2);
+        cudaStreamSynchronize(s1);
+        float t[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        int prev = 0;
+        for (int i = 1; i < 7; ++i) {
+            if (g_pe[i] == nullptr) break;
+            float ms = 0.0f;
+            if (cudaEventElapsedTime(&ms, g_pe[prev], g_pe[i]) != cudaSuccess) break;
+            t[i] = ms;
+            prev = i;
+        }
+        cudaGetLastError();
+        const double host_total = now_s() - t_start;
+        std::fprintf(stderr,
+            "[lf] N=%d D=%d G=%dx%d steps=%d | total %.2f ms | grid_up %.2f "
+            "scores %.2f softmax+W %.2f scatter %.2f stencil %.2f out %.2f "
+            "| host narrow %.2f widen %.2f (excl.)\n",
+            N, D, H, W, steps, host_total * 1e3, t[1], t[2], t[3] - t[2], t[4],
+            t[5] - t[4], t[6] - t[5], g_host_narrow_s * 1e3, g_host_widen_s * 1e3);
     }
     g_err[0] = '\0';
     return 0;

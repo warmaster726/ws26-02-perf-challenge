@@ -200,3 +200,17 @@ regime now sits:
    with online-softmax rescaling removes the 1.7 GB score read+write (~3 ms), but
    replaces cuBLAS with a hand-written fp64 GEMM; only worth it if measured.
 3. Stencil `K = 16` with a 64x64 tile (marginal, already transfer-bound).
+
+### Stage profiler (opt-in, no cost by default)
+
+`LF_PROFILE=1 ./eval.py --suite public --trials 5` prints one line per solve:
+
+```
+[lf] N=10240 D=128 G=512x512 steps=20 | total 8.31 ms | grid_up 0.04 scores 5.92
+     softmax+W 2.11 scatter 0.01 stencil 0.18 out 0.02 | host narrow 0.00 widen 0.00 (excl.)
+```
+
+Marks are `cudaEventRecord` on the two compute streams; when `LF_PROFILE` is unset no
+event is created and no clock is read, so the shipped path is byte-identical (only a
+few predicted-false branches). `host narrow/widen` are wall-clock times of the host-side
+staging loops, which overlap GPU work and are therefore reported separately.
