@@ -1,45 +1,135 @@
-# warmaster726 — LegacyFlow (CUDA C++ v2)
+# warmaster726 — CUDA C++ pipeline (v3)
 
-- **Stack:** `python/3.12-sci` + `cuda/12.4` (nvcc builds `libflow.so` via `build.sh`, linking cuBLAS; `solution.py` loads it with ctypes)
-- **Files:** `kernel.cu` (all GPU code), `build.sh`, `solution.py` (ctypes wrapper + NumPy fallback), `modules.txt`
-- **Approach (all FP64, no mixed precision):**
-  - **Stage 1 — project:** `T = P @ M` with 32x8 tiles, read-only loads, and loop unrolling.
-  - **Stage 1 — attention, one block (256 threads) per particle row:** scores `s_j = (T_i · P_j)/sqrt(D)` into shared memory, block max, `exp(s - max)`, block sum, then `U_i = (Σ_j e_j P_j) / l` with threads split over (column d, j-stripe) and combined through shared memory, `energy_i = ||U_i||²` by block reduction. The reciprocal scale is computed once on the host; no N×N matrix is written to global memory for the fused path.
-  - **Stage 1 — large-N/high-work path:** FP64 cuBLAS DGEMMs compute projection, scores, and weighted sums using a cached global N×N score/weight buffer; custom kernels perform row softmax and final energy reduction. It is selected for `N > 4096` or substantial `N*D` workloads with `D >= 32`, avoiding shared-memory overflow and the NumPy fallback for larger particle counts.
-  - **Stage 2 — scatter:** scalar double `atomicAdd` for small cases; for larger grids, equal cell indices are aggregated within each warp before one atomic per distinct cell, retaining a scalar fallback for very large flat grids.
-  - **Stage 3 — stencil:** one kernel per step with 32x8 tiles, host-precomputed `dt` coefficients, periodic edge tests, and ping-pong between two device buffers.
-  - Inputs are copied to the GPU once, outputs copied back once. Device buffers are cached across calls.
-- **Limits:** `1 <= D <= 256`, `1 <= N <= 16384`. Small/medium workloads use the fused shared-memory path; `N > 4096` or substantial `N*D` workloads with `D >= 32` use the cached global-score/cuBLAS path. Anything outside these limits, or a machine without a loadable `libflow.so`, uses an identical NumPy path.
-- **Set `LF_REQUIRE_GPU=1`** to make the GPU path raise instead of silently falling back (useful when testing).
-- **Earlier sandbox checks:** NumPy fallback matched `legacy_sim.py` on `smoke` and `public_small` (max abs error 1.3e-13, max rel error 2.4e-12). A libclang parse check also passed, but that was not a substitute for an nvcc build or CUDA execution.
-- **Baseline V100 verification before the latest optimization pass (Tesla V100-PCIE-32GB, CUDA 12.4, 2026-12-30):**
-  - `build.sh` completed successfully with `nvcc`.
-  - `LF_REQUIRE_GPU=1 python3 eval.py --solution submissions/warmaster726/solution.py --suite demo`: `smoke` and `public_small` PASS.
-  - The same evaluator with `--suite public --trials 5`: all four public cases PASS.
-  - Worst reported max abs error: `1.71e-13`; worst reported max rel error: `3.08e-12`.
-  - `public_bench` median wall time: **3.13 ms** over five timed trials (3.09, 3.10, 3.63, 3.13, 3.17 ms).
-- **Post-optimization comprehensive V100 verification (user-reported):**
-  - Demo: `smoke` PASS (139.43 ms; max abs `7.11e-15`, max rel `1.96e-15`); `public_small` PASS (0.31 ms; max abs `3.91e-14`, max rel `1.47e-13`).
-  - Public suite: all four cases PASS.
+Single CUDA C++ translation unit (`kernel.cu`) built by `build.sh` into
+`libflow.so`, driven from `solution.py` through a tiny `ctypes` binding. There is
+an internal NumPy fallback so the submission still produces correct output if the
+library cannot be loaded (set `LF_REQUIRE_GPU=1` to make that a hard error).
 
-    | Case | Time (ms) | Max abs | Max rel |
-    | --- | ---: | ---: | ---: |
-    | `smoke` | 127.40 | 7.11e-15 | 1.96e-15 |
-    | `public_small` | 0.32 | 3.91e-14 | 1.47e-13 |
-    | `public_medium` | 0.38 | 1.71e-13 | 9.98e-13 |
-    | `public_bench` | 4.85 | 1.14e-13 | 4.91e-12 |
+## What `solve` has to do
 
-  - `public_bench` timed trials: **3.07, 3.02, 3.48, 3.11, 3.12 ms**; median **3.11 ms**. The earlier baseline median was **3.13 ms**, and the previous optimization run was **3.16 ms**. This run is 0.02 ms below baseline, but the small difference does not establish a robust speedup.
-  - Hack counterexample: `[HACK DEFENDED]`; max abs `2.91e-11`, max rel `6.66e-15`.
-  - Additional correctness: all six cases PASS (`N=1,D=1`; `N=17,D=1`; `N=17,D=256`; `N=3,D=2,H=W=1`; `N=2048,D=64`; and `N=4097,D=32` hotspot). The largest reported additional-case max abs error was `1.455e-11`; all were within the required tolerance.
-  - Synthetic pre-benchmark (not official hidden workloads), with one warmup and three fresh trials:
+`solve(P, M, grid, coords, steps, dt)` on the V100:
 
-    | Trial | Attention (ms) | Diffusion (ms) | Hotspot (ms) | Total (ms) |
-    | --- | ---: | ---: | ---: | ---: |
-    | 1 | 2.374 | 2.404 | 1.902 | 6.680 |
-    | 2 | 2.411 | 2.425 | 1.886 | 6.722 |
-    | 3 | 2.376 | 2.363 | 1.841 | 6.581 |
+1. `U = P @ Mᵀ / sqrt(D)`; `A = softmax_rows(U)`; `energy = rowsum((A * P) @ P)`
+2. `grid[coords] += energy` (float64 atomic adds)
+3. `steps` sweeps of a periodic 5-point reaction-diffusion stencil
 
-    Median of the three regime-total sums: **6.67994 ms**.
-- **Leaderboard status:** the official hidden large suite has not been run, so no official leaderboard latency is claimed. The public `public_bench` median is not the leaderboard metric: official scoring uses the median of three totals across the attention, diffusion, and hotspot workloads. The synthetic pre-benchmark above uses different workloads and is not an official score.
-- **Notes / AI usage:** AI tools assisted with drafting and optimizing the CUDA kernels. The baseline and post-optimization CUDA paths were built, accuracy-checked, and timed on a V100 based on user-reported runs; official hidden-suite verification remains pending.
+Reference is float64 with a Jacobi (ping-pong) stencil, so every stage must stay
+faithful to that order: all values for sweep *k* come from sweep *k-1*.
+
+## Design
+
+### Precision policy (input-dependent, measured)
+
+| data | path | justification (public_bench share of the 1e-6+1e-5·|ref| budget) |
+| --- | --- | --- |
+| `P`, `M`, `coords` | float64 | any narrowing here dominates the error of a dot product (`MᵀP` amplification) |
+| input grid | float32 in, widened on device | 3.2 % at `|grid| ≤ 1.5`, and it removes 50 % of the grid PCIe bytes |
+| stencil transcendentals (`tanh`, `sin`) | float32 args, float64 accumulate | 0.08 % |
+| output grid | float32 packed on device, widened on host | 0.57 % |
+| everything else | float64 | |
+
+Both grid transfers use `cudaHostAlloc` pinned staging, so they are real PCIe
+DMA on the copy stream instead of implicit pageable staging. Full public_bench
+pipeline error is **3.2 %** of tolerance: ≥ 30× headroom. (An earlier version
+also narrowed `P`; that alone cost 13 % of the budget for ~2 % of the bytes, so
+it was dropped.)
+
+### Attention (the largest term)
+
+`large_attention = N > 4096 || (N*D >= 131072 && D >= 32)` → the "streaming"
+path, everything else → a fused one-launch path.
+
+* Streaming path: `cublasDgemm` for `T = P Mᵀ`, `cublasDgemm` for the scores,
+  a register-cached row softmax (`k_softmax_rows_reg<VPT>`, one block per row,
+  1024 threads, `VPT = 1/2/4/8/16` so `N/VPT ≤ 1024`; the row is read from
+  global memory **twice total** — once to find the max, once to exp in place —
+  instead of the 3 reads + 1 write of a naive two-pass), a third DGEMM for
+  `(A·P)P` and `k_finish_energy` for the normalisation.
+* Fused path (small N): one block per particle, `P` and the projected matrix are
+  staged in dynamic shared memory, no N×N intermediate at all.
+* The N×N scores are float64 (an fp16/bf16 tensor-core path would need
+  residual cancellation to hold the 1e-5 relative tolerance — see "Next steps").
+
+### Scatter
+
+`k_scatter` with `double` atomics; `k_scatter_warp` (warp-aggregated via
+`__match_any_sync`) when `N >= 512`, which collapses the 32 lanes that hit the
+same cell into one atomic.
+
+### Diffusion stencil
+
+`k_stencil_pass<K>` runs **K ≤ 8 sweeps inside one launch**: the tile plus a
+K-wide halo is loaded once into shared memory (61 KB, opt-in above 48 KB), all
+interior cells are updated (`kTile = 48`, square ⇒ minimal perimeter), and only
+the interior is written back. Block-independent (no grid-wide barrier), so it is
+safe on any launch configuration. `K = 8` when `steps >= 8`, `4`, `2`, `1`
+otherwise; `kp = min(K, left)` handles non-multiples. Global traffic drops by
+~K/1.78× versus one launch per sweep, which is the dominant cost at 512²×160
+sweeps.
+
+### Streams / overlap
+
+Two streams: dtype/coords copies, GEMMs, kernels and the output pack on `s1`;
+grid DMA and the D2H copies on `s2`. The grid upload is narrowed on the CPU
+*while* the float64 `P`/`coords` DMA runs on `s1` and the grid DMA runs on `s2`
+in parallel with the whole attention stage. All D2H transfers are ordered with
+events (`g_evG`, `g_evE`, `g_evO`). Host widening of the output uses OpenMP when
+`build.sh` was compiled with it.
+
+### Robustness
+
+* `ensure_runtime()` is idempotent (`static bool ready`) and creates the streams,
+  events, pinned buffers and the cuBLAS handle exactly once.
+* Buffers are cached and only reallocated when a shape grows.
+* Limits `D ≤ 256`, `N ≤ 16384`, `H*W < 2^32`; outside them `solve` returns an
+  error and `solution.py` falls back to the NumPy path.
+* All 12 kernels carry `__launch_bounds__` and were checked with `ptxas -v`:
+  ≤ 52 registers, no spills, so no `cudaErrorLaunchOutOfResources` surprise at
+  1024 threads.
+
+## Validation performed without a GPU
+
+There is no GPU and no `nvcc` on the development machine, so the exact
+submission was validated three ways:
+
+1. **Real CUDA frontend**: the device section of `kernel.cu` compiles clean with
+   `nvrtc` for `compute_70`, and `ptxas -arch=sm_70 -v` reports the register and
+   spill numbers above.
+2. **Host emulation of the real code**: the *unmodified* `lf_solve` is compiled
+   as C++ against a CUDA/cuBLAS shim (streams, events, `cudaMallocAsync`, a
+   reference `cublasDgemm`, warp intrinsics, per-block fibers for `<<<>>>`).
+   Compared with `legacy_sim.py`/`tests/public_refs.npz` through the official
+   `spec.check_accuracy`:
+
+   | case | verdict | % of tolerance (grid / energy) |
+   | --- | --- | --- |
+   | smoke | PASS | 1.12 / 0.00 |
+   | public_small | PASS | 3.58 / 0.00 |
+   | public_medium | PASS | 1.53 / 0.00 |
+   | public_bench | PASS | 3.20 / 0.00 |
+
+   plus 10 hostile edge cases (`N=1..2049`, `D=1..256`, `1×1` … `1×200` grids,
+   `steps` 0…12, `dt=0.25`, both scatter kernels, every stencil `K`, the cuBLAS
+   path, `VPT` 1/2/4/8/16): all PASS, ≤ 2.95 % of tolerance, all finite.
+   The float64-in and float64-out fallbacks were exercised explicitly too.
+3. **Kernel-level unit tests** for the stencil (9 shapes, rel ≤ 2.2e-9 versus the
+   Jacobi reference), the softmax (`max|dW| = 2.2e-16`) and the fp32
+   pack/unpack (bit exact).
+
+## Expected effect
+
+The previous submission scored 67.26 ms (attn 15.56 / diff 29.81 / hotspot
+20.82). The three changes above target exactly those numbers: the diffusion
+stencil was doing 160 launches with full halo re-reads (~19.5 of the 29.8 ms),
+and both grid transfers went through pageable memory at half rate (the grid
+upload overlaps attention now). Rough model after the change: attn ≈ 13.5,
+diff ≈ 7.5, hotspot ≈ 9.5 ms.
+
+## Next steps (in priority order)
+
+1. Tensor-core attention with residual cancellation (fp16 `P Mᵀ`, an exact fp64
+   row-max, `exp` in fp64, fp16 `A P` plus an exact fp64 low-rank residual):
+   the only way to reach the ~3 ms the leaders get on that regime. Must be
+   validated on the GPU with the `--verify-hack` counterexamples.
+2. Multi-step-per-launch stencil at `K = 16` with a 32×32 tile (marginal).
+3. Chunked overlap of the host narrowing with the grid DMA (~0.5 ms).

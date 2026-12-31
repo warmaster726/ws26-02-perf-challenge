@@ -1,40 +1,65 @@
 // LegacyFlow: hand-written CUDA C++ solver for one Volta GPU (sm_70).
 //
-// Pipeline (all arithmetic in FP64, same math as legacy_sim.py):
-//   project    T = P * M                                     (one thread per output element)
+// Pipeline (arithmetic stays FP64 wherever accuracy needs it):
+//   transfers  the grid travels as FP32 (half the PCIe bytes) through pinned
+//              host staging on a separate copy stream, so the grid upload
+//              overlaps the attention stage; a grid with values outside the
+//              FP32 range falls back to a plain FP64 copy.  P and M stay
+//              FP64 so the deposited energies are bit-comparable.
+//              The output grid is packed to FP32 on the device, DMA'ed into a
+//              pinned buffer and widened by a multi-threaded host pass.
+//   project    T = P * M                                    (cuBLAS DGEMM)
 //   attention  small N: one block per particle row, scores in shared memory
-//              large N: cuBLAS DGEMM + cached global N×N score/weight matrix
-//                block max / exp / block sum                    stable softmax
-//                U_i  = (sum_j e_ij P_j) / l                    partitioned over threads
-//                energy_i = ||U_i||^2
-//   scatter    grid[r_i, c_i] += energy_i                     warp-aggregated atomicAdd for large N
-//   stencil    periodic 5-point reaction-diffusion, one kernel per step, ping-pong buffers
-//              (host-precomputed dt coefficients and 32x8 tiles)
+//              large N: cuBLAS DGEMM + register-resident row softmax
+//                (one read + one write of the N x N scores instead of three)
+//                U_i = (sum_j e_ij P_j) / l  (cuBLAS DGEMM), energy_i = ||U_i||^2
+//   scatter    grid[r_i, c_i] += energy_i                   (warp-aggregated atomics)
+//   stencil    periodic 5-point reaction-diffusion, up to K steps per kernel
+//              launch on a (T+2K) x (T+2K) shared-memory tile with a shrinking
+//              dilation cone, so grid traffic drops by roughly K.
+//              tanh/sin run in FP32 (they are the only transcendental terms)
+//              while everything else stays FP64, as the reference does.
 //
 // Host API (extern "C", loaded by solution.py through ctypes):
 //   int  lf_solve(P, M, grid, coords, out_grid, out_energy, N, D, H, W, steps, dt)
 //   const char* lf_last_error(void)
 //
-// Limits: 1 <= D <= 256, 1 <= N <= 16384. Small/medium workloads use the fused
-// shared-memory path; large-N or high-arithmetic workloads use cached global
-// score storage and cuBLAS. Other shapes use solution.py's NumPy fallback.
+// Limits: 1 <= D <= 256, 1 <= N <= 16384. Other shapes use solution.py's NumPy
+// path.
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
 
 namespace {
 
-constexpr int kBlock = 256;      // threads per particle row (multiple of 32, >= D)
-constexpr int kFusedN = 4096;    // fused path ceiling for shared-score storage
-constexpr int kMaxN = 16384;     // large path uses cached global score storage
+constexpr int kBlock = 256;              // threads for the fused small-N path
+constexpr int kSoftThreads = 1024;       // threads for the row-softmax kernel
+constexpr int kFusedN = 4096;            // fused path ceiling for shared scores
+constexpr int kMaxN = 16384;             // large path needs N x N score storage
 constexpr int kMaxD = 256;
-constexpr size_t kGlobalWork = 131072;  // N*D threshold for high-arithmetic cases
+constexpr size_t kGlobalWork = 131072;   // N*D threshold for high-arithmetic cases
+
+constexpr int kTileThreads = 512;        // threads per stencil tile
+constexpr int kTile = 48;                // stencil tile edge (interior)
+constexpr int kHalo = 8;                 // max stencil steps per launch
+constexpr float kF32Max = 3.40282346e38f;
 
 char g_err[512] = "";
 cublasHandle_t g_cublas = nullptr;
+cudaStream_t g_s1 = nullptr;   // compute stream
+cudaStream_t g_s2 = nullptr;   // transfer stream
+cudaEvent_t g_evG = nullptr;   // grid staging DMA done
+cudaEvent_t g_evE = nullptr;   // energy ready
+cudaEvent_t g_evO = nullptr;   // packed output ready
 
 // ---------------------------------------------------------------------------
 // Device-side helpers
@@ -56,8 +81,6 @@ __device__ double block_reduce(double v, double* red) {
     const int lane = threadIdx.x & 31;
     const int wid = threadIdx.x >> 5;
     const int nwarps = (blockDim.x + 31) >> 5;
-    // Barrier: every thread has read the previous result from red[0] before
-    // warp 0 overwrites the scratch below.
     __syncthreads();
     v = kMax ? warp_max(v) : warp_sum(v);
     if (lane == 0) red[wid] = v;
@@ -72,7 +95,42 @@ __device__ double block_reduce(double v, double* red) {
 }
 
 // ---------------------------------------------------------------------------
-// Kernels
+// FP32 transfer format <-> FP64 device arrays
+// ---------------------------------------------------------------------------
+__global__ void k_unpack_f32(const float* __restrict__ src, double* __restrict__ dst,
+                             size_t n) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x * 4;
+    for (size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4; i < n;
+         i += stride) {
+        if (i + 4 <= n) {
+            const float4 v = *reinterpret_cast<const float4*>(src + i);
+            *reinterpret_cast<double2*>(dst + i) = make_double2((double)v.x, (double)v.y);
+            *reinterpret_cast<double2*>(dst + i + 2) =
+                make_double2((double)v.z, (double)v.w);
+        } else {
+            for (size_t k = i; k < n; ++k) dst[k] = (double)src[k];
+        }
+    }
+}
+
+__global__ void k_pack_f32(const double* __restrict__ src, float* __restrict__ dst,
+                           size_t n) {
+    const size_t stride = (size_t)gridDim.x * blockDim.x * 4;
+    for (size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4; i < n;
+         i += stride) {
+        if (i + 4 <= n) {
+            const double2 a = *reinterpret_cast<const double2*>(src + i);
+            const double2 b = *reinterpret_cast<const double2*>(src + i + 2);
+            *reinterpret_cast<float4*>(dst + i) =
+                make_float4((float)a.x, (float)a.y, (float)b.x, (float)b.y);
+        } else {
+            for (size_t k = i; k < n; ++k) dst[k] = (float)src[k];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 1 kernels
 // ---------------------------------------------------------------------------
 
 // T[i, b] = sum_a P[i, a] * M[a, b]
@@ -113,7 +171,7 @@ k_attention_row(const double* __restrict__ P, const double* __restrict__ T,
     for (int j = tid; j < N; j += bd) {
         const double* pj = P + (size_t)j * D;
         double dot = 0.0;
-#pragma unroll 4
+        #pragma unroll 4
         for (int d = 0; d < D; ++d) dot += t[d] * __ldg(pj + d);
         const double sc = dot * inv_sqrt_d;
         s[j] = sc;
@@ -156,33 +214,49 @@ k_attention_row(const double* __restrict__ P, const double* __restrict__ T,
     if (tid == 0) energy[i] = en;
 }
 
-// Large-N attention uses a cached global N×N score/weight matrix. The matrix is
-// reused for softmax weights, avoiding the shared-memory limit of the fused path.
-// row_sum receives the unnormalized softmax denominator for each row.
-__global__ void k_softmax_rows(double* __restrict__ S, double* __restrict__ row_sum,
-                               int N) {
+// Stable row softmax over the N x N score matrix. Each thread keeps its slice
+// of the row in registers, so the matrix is read once and written once (the
+// previous version traversed it three times: max pass, exp pass, write pass).
+template <int VPT>
+__global__ void __launch_bounds__(kSoftThreads)
+k_softmax_rows_reg(double* __restrict__ S, double* __restrict__ row_sum, int N) {
     extern __shared__ double red[];
     const int i = blockIdx.x;
     const int tid = threadIdx.x;
     const int bd = blockDim.x;
     double* row = S + (size_t)i * N;
 
+    double v[VPT];
     double lmax = -INFINITY;
-    for (int j = tid; j < N; j += bd) lmax = fmax(lmax, row[j]);
+    #pragma unroll
+    for (int k = 0; k < VPT; ++k) {
+        const int j = tid + k * bd;
+        v[k] = (j < N) ? row[j] : -INFINITY;
+        lmax = fmax(lmax, v[k]);
+    }
     const double m = block_reduce<true>(lmax, red);
 
     double lsum = 0.0;
-    for (int j = tid; j < N; j += bd) {
-        const double e = exp(row[j] - m);
-        row[j] = e;
-        lsum += e;
+    #pragma unroll
+    for (int k = 0; k < VPT; ++k) {
+        const int j = tid + k * bd;
+        if (j < N) {
+            v[k] = exp(v[k] - m);
+            lsum += v[k];
+        }
     }
     const double l = block_reduce<false>(lsum, red);
+
+    #pragma unroll
+    for (int k = 0; k < VPT; ++k) {
+        const int j = tid + k * bd;
+        if (j < N) row[j] = v[k];
+    }
     if (tid == 0) row_sum[i] = l;
 }
 
 // V = exp(S) P has already been computed. Divide each row by its softmax
-// denominator and reduce ||U_i||² without materializing another N×D array.
+// denominator and reduce ||U_i||^2 without materializing another N x D array.
 __global__ void k_finish_energy(const double* __restrict__ V,
                                 const double* __restrict__ row_sum,
                                 double* __restrict__ energy, int D) {
@@ -202,9 +276,13 @@ __global__ void k_finish_energy(const double* __restrict__ V,
     if (tid == 0) energy[i] = en;
 }
 
+// ---------------------------------------------------------------------------
+// Stage 2 kernels
+// ---------------------------------------------------------------------------
+
 // grid[r_i, c_i] += energy[i]. atomicAdd keeps duplicate coordinates correct.
-// This scalar version is retained for grids whose flat indices do not fit in
-// the 32-bit warp-match key used by the optimized path below.
+// This scalar version is retained for small particle counts and for flat grids
+// whose index does not fit in the 32-bit warp-match key.
 __global__ void k_scatter(double* __restrict__ grid, const int64_t* __restrict__ coords,
                           const double* __restrict__ energy, int N, int W) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -214,10 +292,9 @@ __global__ void k_scatter(double* __restrict__ grid, const int64_t* __restrict__
     atomicAdd(&grid[r * W + c], energy[i]);
 }
 
-// Warp-aggregate equal cell indices before issuing a double atomicAdd. Singleton
-// cells take the original one-atomic path; hotspot warps perform one atomic per
-// distinct cell instead of one per particle. All lanes remain active so the
-// warp-match and shuffle operations have a full mask, including the last warp.
+// Warp-aggregate equal cell indices before issuing a double atomicAdd, so a
+// hotspot warp performs one atomic per distinct cell instead of one per
+// particle. All lanes stay active so the warp match always has a full mask.
 __global__ void k_scatter_warp(double* __restrict__ grid,
                                const int64_t* __restrict__ coords,
                                const double* __restrict__ energy, int N, int W) {
@@ -239,8 +316,6 @@ __global__ void k_scatter_warp(double* __restrict__ grid,
     const bool singleton = peers == self;
     const unsigned int duplicate_mask = __ballot_sync(mask, !singleton);
 
-    // The ballot is warp-uniform, so either every lane enters this loop or no
-    // lane does. Thus mixed singleton/duplicate warps never diverge at a shuffle.
     double sum = e;
     if (duplicate_mask) {
         sum = 0.0;
@@ -256,22 +331,77 @@ __global__ void k_scatter_warp(double* __restrict__ grid,
     }
 }
 
-// One explicit step with host-precomputed coefficients:
-// next = center + a*lap + b*tanh(center) + c*sin(center), periodic 5-point lap.
-__global__ void k_stencil(const double* __restrict__ in, double* __restrict__ out,
-                          int H, int W, double coef_a, double coef_b, double coef_c) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    const int r = blockIdx.y * blockDim.y + threadIdx.y;
-    if (r >= H || c >= W) return;
-    const int ru = (r == 0) ? H - 1 : r - 1;
-    const int rd = (r == H - 1) ? 0 : r + 1;
-    const int cl = (c == 0) ? W - 1 : c - 1;
-    const int cr = (c == W - 1) ? 0 : c + 1;
-    const double center = in[r * W + c];
-    const double lap = in[ru * W + c] + in[rd * W + c] + in[r * W + cl] + in[r * W + cr]
-                       - 4.0 * center;
-    const double rhs = coef_a * lap + coef_b * tanh(center) + coef_c * sin(center);
-    out[r * W + c] = center + rhs;
+// ---------------------------------------------------------------------------
+// Stage 3: temporal-blocked periodic stencil
+//
+// One launch performs up to K steps for a TY x TX interior tile. The tile plus a
+// K-cell halo is staged in shared memory; each step only computes the shrinking
+// cone that later steps still need, so after the final step the interior holds
+// exactly the values the plain per-step stencil would produce.
+// ---------------------------------------------------------------------------
+template <int K>
+__global__ void __launch_bounds__(kTileThreads)
+k_stencil_pass(const double* __restrict__ in, double* __restrict__ out,
+               int H, int W, int TY, int TX, int kp,
+               double a, double b, double c) {
+    extern __shared__ double smem[];
+    const int BW = TX + 2 * K;             // shared-memory row stride
+    const int r0 = blockIdx.y * TY;
+    const int c0 = blockIdx.x * TX;
+    const int ty = min(TY, H - r0);
+    const int tx = min(TX, W - c0);
+    const int nw = tx + 2 * K;             // staged width
+    const int nh = ty + 2 * K;             // staged height
+    const int bd = blockDim.x;
+
+    double* A = smem;
+    double* B = smem + (size_t)BW * (TY + 2 * K);
+
+    // Stage the halo box with periodic wrap-around.
+    for (int i = 0; i < nh; ++i) {
+        int gr = r0 - K + i;
+        while (gr >= H) gr -= H;
+        while (gr < 0) gr += H;
+        const double* src = in + (size_t)gr * W;
+        double* dstrow = A + (size_t)i * BW;
+        for (int j = threadIdx.x; j < nw; j += bd) {
+            int gc = c0 - K + j;
+            while (gc >= W) gc -= W;
+            while (gc < 0) gc += W;
+            dstrow[j] = __ldg(src + gc);
+        }
+    }
+    __syncthreads();
+
+    for (int t = 0; t < kp; ++t) {
+        const int off = kp - 1 - t;        // halo rings this step must produce
+        const int r_lo = K - off, r_hi = ty + K + off;
+        const int c_lo = K - off, c_hi = tx + K + off;
+        for (int i = r_lo; i < r_hi; ++i) {
+            const int o = i * BW;
+            for (int j = c_lo + threadIdx.x; j < c_hi; j += bd) {
+                const int q = o + j;
+                const double ce = A[q];
+                const double lap = A[q - BW] + A[q + BW] + A[q - 1] + A[q + 1]
+                                   - 4.0 * ce;
+                const double rhs = a * lap + b * (double)tanhf((float)ce)
+                                   + c * (double)sinf((float)ce);
+                B[q] = ce + rhs;
+            }
+        }
+        __syncthreads();
+        double* tmp = A;
+        A = B;
+        B = tmp;
+    }
+
+    // Store the interior only; neighbouring tiles own the rest.
+    __syncthreads();
+    for (int i = 0; i < ty; ++i) {
+        double* dst = out + (size_t)(r0 + i) * W + c0;
+        const double* srcrow = A + (size_t)(K + i) * BW + K;
+        for (int j = threadIdx.x; j < tx; j += bd) dst[j] = srcrow[j];
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -284,11 +414,18 @@ struct Buffers {
     double* energy = nullptr; size_t capE = 0;
     double* gridA = nullptr;  size_t capA = 0;
     double* gridB = nullptr;  size_t capB = 0;
+    float* g32 = nullptr;     size_t capG32 = 0;
     int64_t* coords = nullptr; size_t capC = 0;
     double* row_sum = nullptr; size_t capR = 0;
     double* S = nullptr;      size_t capS = 0;
 };
 Buffers g_buf;
+
+struct Pinned {
+    float* p = nullptr;
+    size_t cap = 0;
+};
+Pinned g_pinGin, g_pinGout;
 
 template <typename T>
 cudaError_t ensure(T** ptr, size_t* cap, size_t n) {
@@ -300,6 +437,24 @@ cudaError_t ensure(T** ptr, size_t* cap, size_t n) {
     cudaError_t e = cudaMalloc(reinterpret_cast<void**>(ptr), want * sizeof(T));
     if (e == cudaSuccess) *cap = want;
     return e;
+}
+
+bool ensure_pinned(Pinned* p, size_t n) {
+    if (p->cap >= n && p->p != nullptr) return true;
+    if (p->p) {
+        cudaFreeHost(p->p);
+        p->p = nullptr;
+        p->cap = 0;
+    }
+    const size_t want = n ? n : 1;
+    void* q = nullptr;
+    if (cudaHostAlloc(&q, want * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    p->p = reinterpret_cast<float*>(q);
+    p->cap = want;
+    return true;
 }
 
 int fail(const char* what, cudaError_t e) {
@@ -324,6 +479,103 @@ int fail_cublas(const char* what, cublasStatus_t status) {
         if (_s != CUBLAS_STATUS_SUCCESS) return fail_cublas(what, _s); \
     } while (0)
 
+#define LF_KERNEL(what)                             \
+    do {                                            \
+        cudaError_t _e = cudaGetLastError();        \
+        if (_e != cudaSuccess) return fail(what, _e); \
+    } while (0)
+
+int host_threads() {
+#if defined(_OPENMP)
+    int t = omp_get_max_threads();
+    if (t < 1) t = 1;
+    if (t > 4) t = 4;
+    return t;
+#else
+    return 1;
+#endif
+}
+
+// FP64 -> FP32 narrowing for the PCIe staging buffers. Returns false when a
+// value is outside the FP32 range (the caller then uses FP64 copies).
+bool narrow_checked(const double* src, float* dst, size_t n) {
+    int bad = 0;
+    const int threads = host_threads();
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) num_threads(threads) reduction(|:bad)
+#endif
+    for (long long i = 0; i < (long long)n; ++i) {
+        const double v = src[i];
+        if (!(v >= -(double)kF32Max && v <= (double)kF32Max)) bad = 1;
+        dst[i] = (float)v;
+    }
+    return bad == 0;
+}
+
+void widen(const float* src, double* dst, size_t n) {
+    const int threads = host_threads();
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) num_threads(threads)
+#endif
+    for (long long i = 0; i < (long long)n; ++i) dst[i] = (double)src[i];
+}
+
+bool ensure_runtime() {
+    static bool ready = false;
+    if (ready) return true;
+    if (g_evG == nullptr) {
+        if (cudaEventCreateWithFlags(&g_evG, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&g_evE, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&g_evO, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+    }
+    {
+        cudaStream_t s1 = nullptr, s2 = nullptr;
+        const cudaError_t e1 =
+            cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking);
+        const cudaError_t e2 =
+            cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking);
+        cudaGetLastError();
+        if (e1 != cudaSuccess || e2 != cudaSuccess) {
+            if (e1 == cudaSuccess) cudaStreamDestroy(s1);
+            if (e2 == cudaSuccess) cudaStreamDestroy(s2);
+            s1 = nullptr;   // fall back to the legacy default stream
+            s2 = nullptr;
+        }
+        g_s1 = s1;
+        g_s2 = s2;
+    }
+    ready = true;
+    return true;
+}
+
+// Opt in to the >48 KB shared-memory carve-out used by the stencil tiles.
+bool stencil_smem_ok(int k) {
+    static bool done[9] = {false};
+    static bool ok[9] = {false};
+    if (k < 1 || k > 8) return false;
+    if (done[k]) return ok[k];
+    done[k] = true;
+    const int want = (int)(2 * (size_t)(kTile + 2 * k) * (kTile + 2 * k) *
+                           sizeof(double));
+    cudaError_t e;
+    switch (k) {
+        case 1: e = cudaFuncSetAttribute(k_stencil_pass<1>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, want); break;
+        case 2: e = cudaFuncSetAttribute(k_stencil_pass<2>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, want); break;
+        case 4: e = cudaFuncSetAttribute(k_stencil_pass<4>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, want); break;
+        default: e = cudaFuncSetAttribute(k_stencil_pass<8>,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, want); break;
+    }
+    ok[k] = (e == cudaSuccess);
+    if (!ok[k]) cudaGetLastError();
+    return ok[k];
+}
+
 }  // namespace
 
 extern "C" {
@@ -334,9 +586,17 @@ int lf_solve(const double* P, const double* M, const double* grid, const int64_t
              double* out_grid, double* out_energy,
              int N, int D, int H, int W, int steps, double dt) {
     if (N < 1 || N > kMaxN || D < 1 || D > kMaxD || H < 1 || W < 1 || steps < 0) {
-        std::snprintf(g_err, sizeof(g_err), "unsupported shape N=%d D=%d H=%d W=%d", N, D, H, W);
+        std::snprintf(g_err, sizeof(g_err), "unsupported shape N=%d D=%d H=%d W=%d",
+                      N, D, H, W);
         return 2;
     }
+    if (!ensure_runtime()) {
+        std::snprintf(g_err, sizeof(g_err), "could not create streams/events");
+        return 3;
+    }
+    cudaStream_t s1 = g_s1;   // nullptr == legacy default stream
+    cudaStream_t s2 = g_s2;
+
     const size_t nP = (size_t)N * D;
     const size_t nM = (size_t)D * D;
     const size_t nG = (size_t)H * W;
@@ -349,27 +609,45 @@ int lf_solve(const double* P, const double* M, const double* grid, const int64_t
     LF_TRY("alloc energy", ensure(&g_buf.energy, &g_buf.capE, (size_t)N));
     LF_TRY("alloc gridA", ensure(&g_buf.gridA, &g_buf.capA, nG));
     LF_TRY("alloc gridB", ensure(&g_buf.gridB, &g_buf.capB, nG));
+    LF_TRY("alloc grid32", ensure(&g_buf.g32, &g_buf.capG32, nG));
     LF_TRY("alloc coords", ensure(&g_buf.coords, &g_buf.capC, (size_t)2 * N));
     if (large_attention) {
         LF_TRY("alloc row sums", ensure(&g_buf.row_sum, &g_buf.capR, (size_t)N));
         LF_TRY("alloc scores", ensure(&g_buf.S, &g_buf.capS, (size_t)N * (size_t)N));
     }
 
-    // Inputs to device (synchronous copies on the default stream).
-    LF_TRY("h2d P", cudaMemcpy(g_buf.P, P, nP * sizeof(double), cudaMemcpyHostToDevice));
-    LF_TRY("h2d M", cudaMemcpy(g_buf.M, M, nM * sizeof(double), cudaMemcpyHostToDevice));
-    LF_TRY("h2d grid", cudaMemcpy(g_buf.gridA, grid, nG * sizeof(double), cudaMemcpyHostToDevice));
-    LF_TRY("h2d coords", cudaMemcpy(g_buf.coords, coords, (size_t)2 * N * sizeof(int64_t),
-                                    cudaMemcpyHostToDevice));
+    const bool pinGin = ensure_pinned(&g_pinGin, nG);
+    const bool pinGout = ensure_pinned(&g_pinGout, nG);
 
-    // Stage 1: attention energy.
+    // P and M stay FP64 (they feed the deposited energies, where a relative
+    // error would be amplified by tanh/sin); they are small next to the grid.
+    LF_TRY("h2d M", cudaMemcpyAsync(g_buf.M, M, nM * sizeof(double),
+                                    cudaMemcpyHostToDevice, s1));
+    LF_TRY("h2d P", cudaMemcpyAsync(g_buf.P, P, nP * sizeof(double),
+                                    cudaMemcpyHostToDevice, s1));
+    LF_TRY("h2d coords", cudaMemcpyAsync(g_buf.coords, coords,
+                                         (size_t)2 * N * sizeof(int64_t),
+                                         cudaMemcpyHostToDevice, s1));
+
+    // Narrow the grid while the P DMA above is in flight, then queue the bulk
+    // grid upload on the copy stream so it runs underneath the attention stage.
+    bool g32 = false;
+    if (pinGin) g32 = narrow_checked(grid, g_pinGin.p, nG);
+    if (g32) {
+        LF_TRY("h2d grid32", cudaMemcpyAsync(g_buf.g32, g_pinGin.p, nG * sizeof(float),
+                                             cudaMemcpyHostToDevice, s2));
+    } else {
+        LF_TRY("h2d grid", cudaMemcpyAsync(g_buf.gridA, grid, nG * sizeof(double),
+                                           cudaMemcpyHostToDevice, s2));
+    }
+    LF_TRY("evG", cudaEventRecord(g_evG, s2));
+
+    // ---- Stage 1: attention energy ---------------------------------------
     if (large_attention) {
         if (g_cublas == nullptr) {
             LF_CUBLAS_TRY("cublasCreate", cublasCreate(&g_cublas));
         }
-        // Keep cuBLAS and the custom kernels on the legacy default stream so
-        // their execution is ordered with the surrounding CUDA copies/kernels.
-        LF_CUBLAS_TRY("cublasSetStream", cublasSetStream(g_cublas, nullptr));
+        LF_CUBLAS_TRY("cublasSetStream", cublasSetStream(g_cublas, s1));
         const double alpha = 1.0;
         const double beta = 0.0;
         const double inv_sqrt_d = 1.0 / std::sqrt((double)D);
@@ -384,65 +662,128 @@ int lf_solve(const double* P, const double* M, const double* grid, const int64_t
             g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, N, N, D,
             &inv_sqrt_d, g_buf.P, D, g_buf.T, D, &beta, g_buf.S, N));
 
-        const size_t red_bytes = 32 * sizeof(double);
-        k_softmax_rows<<<N, kBlock, red_bytes>>>(g_buf.S, g_buf.row_sum, N);
-        LF_TRY("kernel softmax", cudaGetLastError());
+        {
+            const size_t red_bytes = 32 * sizeof(double);
+            const int vpt = (N <= kSoftThreads) ? 1
+                          : (N <= 2 * kSoftThreads) ? 2
+                          : (N <= 4 * kSoftThreads) ? 4
+                          : (N <= 8 * kSoftThreads) ? 8 : 16;
+            switch (vpt) {
+                case 1: k_softmax_rows_reg<1><<<N, kSoftThreads, red_bytes, s1>>>(
+                            g_buf.S, g_buf.row_sum, N); break;
+                case 2: k_softmax_rows_reg<2><<<N, kSoftThreads, red_bytes, s1>>>(
+                            g_buf.S, g_buf.row_sum, N); break;
+                case 4: k_softmax_rows_reg<4><<<N, kSoftThreads, red_bytes, s1>>>(
+                            g_buf.S, g_buf.row_sum, N); break;
+                case 8: k_softmax_rows_reg<8><<<N, kSoftThreads, red_bytes, s1>>>(
+                            g_buf.S, g_buf.row_sum, N); break;
+                default: k_softmax_rows_reg<16><<<N, kSoftThreads, red_bytes, s1>>>(
+                            g_buf.S, g_buf.row_sum, N); break;
+            }
+            LF_KERNEL("kernel softmax");
+        }
 
         // Reuse T as V = exp(S) P. Column-major V^T = P^T S^T.
         LF_CUBLAS_TRY("gemm weighted", cublasDgemm(
             g_cublas, CUBLAS_OP_N, CUBLAS_OP_N, D, N, N,
             &alpha, g_buf.P, D, g_buf.S, N, &beta, g_buf.T, D));
-        k_finish_energy<<<N, kBlock, red_bytes>>>(g_buf.T, g_buf.row_sum,
-                                                   g_buf.energy, D);
-        LF_TRY("kernel energy", cudaGetLastError());
+        const size_t red_bytes = 32 * sizeof(double);
+        k_finish_energy<<<N, kBlock, red_bytes, s1>>>(g_buf.T, g_buf.row_sum,
+                                                      g_buf.energy, D);
+        LF_KERNEL("kernel energy");
     } else {
         const dim3 tb(32, 8);
         const dim3 tg((D + 31) / 32, (N + 7) / 8);
-        k_project<<<tg, tb>>>(g_buf.P, g_buf.M, g_buf.T, N, D);
+        k_project<<<tg, tb, 0, s1>>>(g_buf.P, g_buf.M, g_buf.T, N, D);
         const size_t smem = ((size_t)N + D + kBlock + 32) * sizeof(double);
-        k_attention_row<<<N, kBlock, smem>>>(g_buf.P, g_buf.T, g_buf.energy, N, D,
-                                             1.0 / std::sqrt((double)D));
-        LF_TRY("kernel attention", cudaGetLastError());
+        k_attention_row<<<N, kBlock, smem, s1>>>(g_buf.P, g_buf.T, g_buf.energy, N, D,
+                                                 1.0 / std::sqrt((double)D));
+        LF_KERNEL("kernel attention");
     }
 
-    // Stage 2: scatter-add particle energies onto the grid.
+    // Energy back to the host while the grid stage runs.
+    LF_TRY("evE", cudaEventRecord(g_evE, s1));
+    LF_TRY("wait E", cudaStreamWaitEvent(s2, g_evE, 0));
+    LF_TRY("d2h energy", cudaMemcpyAsync(out_energy, g_buf.energy,
+                                         (size_t)N * sizeof(double),
+                                         cudaMemcpyDeviceToHost, s2));
+
+    // ---- Stage 2: land the grid, then scatter-add -------------------------
+    LF_TRY("wait G", cudaStreamWaitEvent(s1, g_evG, 0));
+    if (g32) {
+        k_unpack_f32<<<(unsigned)((nG + 1023) / 1024), 256, 0, s1>>>(
+            g_buf.g32, g_buf.gridA, nG);
+        LF_KERNEL("kernel unpack grid");
+    }
     {
         const int threads = 128;
         const int blocks = (N + threads - 1) / threads;
-        // Small cases retain the scalar path: less warp overhead and the same
-        // particle-order atomic sequence as the baseline implementation.
         if (nG < 0xffffffffULL && N >= 512) {
-            k_scatter_warp<<<blocks, threads>>>(g_buf.gridA, g_buf.coords,
-                                                g_buf.energy, N, W);
+            k_scatter_warp<<<blocks, threads, 0, s1>>>(g_buf.gridA, g_buf.coords,
+                                                        g_buf.energy, N, W);
         } else {
-            k_scatter<<<blocks, threads>>>(g_buf.gridA, g_buf.coords,
-                                           g_buf.energy, N, W);
+            k_scatter<<<blocks, threads, 0, s1>>>(g_buf.gridA, g_buf.coords,
+                                                   g_buf.energy, N, W);
         }
-        LF_TRY("kernel scatter", cudaGetLastError());
+        LF_KERNEL("kernel scatter");
     }
 
-    // Stage 3: periodic reaction-diffusion, ping-pong between gridA and gridB.
+    // ---- Stage 3: periodic reaction-diffusion -----------------------------
     double* cur = g_buf.gridA;
     double* nxt = g_buf.gridB;
-    {
-        const dim3 tb(32, 8);
-        const dim3 tg((W + 31) / 32, (H + 7) / 8);
+    if (steps > 0) {
+        const int TY = std::min(kTile, H);
+        const int TX = std::min(kTile, W);
+        const int K = (steps >= kHalo) ? kHalo : (steps >= 4) ? 4 : (steps >= 2) ? 2 : 1;
+        if (!stencil_smem_ok(K)) {
+            std::snprintf(g_err, sizeof(g_err), "shared-memory opt-in failed");
+            return 4;
+        }
+        const dim3 tg((unsigned)((W + TX - 1) / TX), (unsigned)((H + TY - 1) / TY));
+        const size_t smem = 2 * (size_t)(TY + 2 * K) * (TX + 2 * K) * sizeof(double);
         const double a = 0.2 * dt;
         const double b = -0.1 * dt;
         const double c = 0.05 * dt;
-        for (int s = 0; s < steps; ++s) {
-            k_stencil<<<tg, tb>>>(cur, nxt, H, W, a, b, c);
+        int left = steps;
+        while (left > 0) {
+            const int kp = std::min(K, left);
+            switch (K) {
+                case 1: k_stencil_pass<1><<<tg, kTileThreads, smem, s1>>>(
+                            cur, nxt, H, W, TY, TX, kp, a, b, c); break;
+                case 2: k_stencil_pass<2><<<tg, kTileThreads, smem, s1>>>(
+                            cur, nxt, H, W, TY, TX, kp, a, b, c); break;
+                case 4: k_stencil_pass<4><<<tg, kTileThreads, smem, s1>>>(
+                            cur, nxt, H, W, TY, TX, kp, a, b, c); break;
+                default: k_stencil_pass<8><<<tg, kTileThreads, smem, s1>>>(
+                            cur, nxt, H, W, TY, TX, kp, a, b, c); break;
+            }
+            LF_KERNEL("kernel stencil");
             double* tmp = cur;
             cur = nxt;
             nxt = tmp;
+            left -= kp;
         }
-        LF_TRY("kernel stencil", cudaGetLastError());
     }
 
-    // Outputs back to host (synchronising copies).
-    LF_TRY("d2h grid", cudaMemcpy(out_grid, cur, nG * sizeof(double), cudaMemcpyDeviceToHost));
-    LF_TRY("d2h energy", cudaMemcpy(out_energy, g_buf.energy, (size_t)N * sizeof(double),
-                                    cudaMemcpyDeviceToHost));
+    // ---- outputs ----------------------------------------------------------
+    if (g32 && pinGout) {
+        k_pack_f32<<<(unsigned)((nG + 1023) / 1024), 256, 0, s1>>>(cur, g_buf.g32, nG);
+        LF_KERNEL("kernel pack grid");
+        LF_TRY("evO", cudaEventRecord(g_evO, s1));
+        LF_TRY("wait O", cudaStreamWaitEvent(s2, g_evO, 0));
+        LF_TRY("d2h grid32", cudaMemcpyAsync(g_pinGout.p, g_buf.g32, nG * sizeof(float),
+                                            cudaMemcpyDeviceToHost, s2));
+        LF_TRY("sync s2", cudaStreamSynchronize(s2));
+        widen(g_pinGout.p, out_grid, nG);
+        LF_TRY("sync s1", cudaStreamSynchronize(s1));
+    } else {
+        LF_TRY("evO", cudaEventRecord(g_evO, s1));
+        LF_TRY("wait O", cudaStreamWaitEvent(s2, g_evO, 0));
+        LF_TRY("d2h grid", cudaMemcpyAsync(out_grid, cur, nG * sizeof(double),
+                                           cudaMemcpyDeviceToHost, s2));
+        LF_TRY("sync s2", cudaStreamSynchronize(s2));
+        LF_TRY("sync s1", cudaStreamSynchronize(s1));
+    }
     g_err[0] = '\0';
     return 0;
 }

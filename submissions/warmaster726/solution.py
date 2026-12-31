@@ -1,22 +1,17 @@
 """LegacyFlow entry point: hand-written CUDA C++ (kernel.cu -> libflow.so via build.sh).
 
-solve() copies the inputs to the GPU once, runs attention energy, scatter-add
-and the periodic stencil there, and copies the two outputs back once. Everything
-is FP64. ctypes loads the shared library; if it is missing, no GPU is visible,
-or the shape is outside the kernel limits, the NumPy path with the same math runs
-instead (a warning goes to stderr when the GPU path fails for a reason other
-than a missing library).
+solve() narrows the grid for the PCIe transfer while P/M/coords upload as FP64,
+runs attention energy, scatter-add and the temporal-blocked periodic stencil on
+the GPU, and widens the packed output on the host.  ctypes loads the shared
+library; if it is missing, no GPU is visible, or the shape is outside the kernel
+limits, an equivalent NumPy path runs instead (a warning goes to stderr when the
+GPU path fails for a reason other than a missing library).
 """
 
 import ctypes
 import os
 import sys
 from pathlib import Path
-
-import math
-import os
-import struct
-from collections import OrderedDict
 
 import numpy as np
 
@@ -37,47 +32,34 @@ except OSError as exc:  # not built yet, or built for another machine
 
 _warned = False
 
-# Capability flags discovered lazily at run time (never at import).
-_COMPILE_STATE = 0  # 0 unknown, 1 ok, -1 disabled
-_CUDA_OK = None     # None unknown, True/False once probed
 
 def _solve_numpy(P, M, grid, coords, steps, dt):
-    """Self-contained NumPy path (identical math to legacy_sim.py, vectorised)."""
+    """Self-contained NumPy path (same math as legacy_sim.py, vectorised)."""
     P = np.asarray(P, dtype=np.float64)
     M = np.asarray(M, dtype=np.float64)
     grid = np.asarray(grid, dtype=np.float64)
     coords = np.asarray(coords, dtype=np.int64)
+    N, D = P.shape
+    H, W = grid.shape
 
+    Q = P @ M
+    S = (Q @ P.T) / np.sqrt(float(D))
+    S -= S.max(axis=1, keepdims=True)
+    weights = np.exp(S)
+    row_sum = weights.sum(axis=1, keepdims=True)
+    U = (weights @ P) / row_sum
+    energy = np.einsum("ij,ij->i", U, U)
 
-def _capture_graph(inbuf, dt_t, steps):
-    """Capture the whole `steps` loop as one CUDA graph; returns (graph, out)."""
-    step_fn = _step_fused_c if _COMPILE_STATE == 1 else _step_eager
-    if step_fn is _step_fused_c:
-        arg = dt_t
-    else:
-        arg = float(dt_t.item())
-    side = torch.cuda.Stream()
-    side.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side):
-        b = inbuf
-        for _ in range(min(steps, 2)):   # warmup: makes Inductor kernels + allocations
-            b = step_fn(b, arg)
-    torch.cuda.current_stream().wait_stream(side)
-    g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
-        b = inbuf
-        for _ in range(steps):
-            b = step_fn(b, arg)
-    return g, b
+    cur = grid.copy()
+    flat = cur.reshape(-1)
+    np.add.at(flat, coords[:, 0] * W + coords[:, 1], energy)
 
-    idx = coords[:, 0] * W + coords[:, 1]
-    cur = grid + np.bincount(idx, weights=energy, minlength=H * W).reshape(H, W)
+    step = float(dt)
     for _ in range(int(steps)):
         lap = (np.roll(cur, 1, axis=0) + np.roll(cur, -1, axis=0)
-               + np.roll(cur, 1, axis=1) + np.roll(cur, -1, axis=1)
-               - 4.0 * cur)
+               + np.roll(cur, 1, axis=1) + np.roll(cur, -1, axis=1) - 4.0 * cur)
         rhs = 0.2 * lap - 0.1 * np.tanh(cur) + 0.05 * np.sin(cur)
-        cur = cur + float(dt) * rhs
+        cur = cur + step * rhs
     return np.asarray(cur, dtype=np.float64), np.asarray(energy, dtype=np.float64)
 
 
