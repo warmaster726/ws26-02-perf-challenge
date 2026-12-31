@@ -60,6 +60,9 @@ cudaStream_t g_s2 = nullptr;   // transfer stream
 cudaEvent_t g_evG = nullptr;   // grid staging DMA done
 cudaEvent_t g_evE = nullptr;   // energy ready
 cudaEvent_t g_evO = nullptr;   // packed output ready
+constexpr int kAttnBatches = 4;
+cudaEvent_t g_evS[kAttnBatches] = {nullptr, nullptr, nullptr, nullptr};  // scores block done
+cudaEvent_t g_evW[kAttnBatches] = {nullptr, nullptr, nullptr, nullptr};  // softmax block done
 
 // ---------------------------------------------------------------------------
 // Device-side helpers
@@ -425,7 +428,82 @@ struct Pinned {
     float* p = nullptr;
     size_t cap = 0;
 };
-Pinned g_pinGin, g_pinGout;
+
+struct PinnedD {
+    double* p = nullptr;
+    size_t cap = 0;
+};
+
+// Two pinned FP32 grid chunks, reused by the upload and the download so that the
+// host conversion of chunk i+1 overlaps the PCIe DMA of chunk i.  ev[i] is
+// recorded on the copy stream every time buf[i] is handed to a transfer, so the
+// host knows when it may touch the buffer again.
+struct PinChunks {
+    float* buf[2] = {nullptr, nullptr};
+    size_t cap[2] = {0, 0};
+    cudaEvent_t ev[2] = {nullptr, nullptr};
+};
+PinChunks g_pin;
+PinnedD g_pinP;
+
+bool ensure_pinchunks() {
+    static bool ready = false;
+    if (ready) return true;
+    for (int i = 0; i < 2; ++i) {
+        if (cudaEventCreateWithFlags(&g_pin.ev[i], cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+    }
+    ready = true;
+    return true;
+}
+
+bool ensure_pin_slot(int slot, size_t cells) {
+    if (g_pin.cap[slot] >= cells && g_pin.buf[slot] != nullptr) return true;
+    if (g_pin.buf[slot]) {
+        cudaFreeHost(g_pin.buf[slot]);
+        g_pin.buf[slot] = nullptr;
+        g_pin.cap[slot] = 0;
+    }
+    void* q = nullptr;
+    const size_t want = cells ? cells : 1;
+    if (cudaHostAlloc(&q, want * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    g_pin.buf[slot] = reinterpret_cast<float*>(q);
+    g_pin.cap[slot] = want;
+    return true;
+}
+
+bool ensure_pinned_d(PinnedD* p, size_t n) {
+    if (p->cap >= n && p->p != nullptr) return true;
+    if (p->p) {
+        cudaFreeHost(p->p);
+        p->p = nullptr;
+        p->cap = 0;
+    }
+    void* q = nullptr;
+    const size_t want = n ? n : 1;
+    if (cudaHostAlloc(&q, want * sizeof(double), cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    p->p = reinterpret_cast<double*>(q);
+    p->cap = want;
+    return true;
+}
+
+// Number of staging chunks: not worth splitting small grids, and each extra
+// chunk costs a host/stream round trip.
+int grid_chunks(size_t nG) {
+    const size_t per = (size_t)1 << 18;      // 256 K cells per chunk
+    if (nG <= per) return 1;
+    size_t c = (nG + per - 1) / per;
+    if (c > 8) c = 8;
+    return (int)c;
+}
 
 template <typename T>
 cudaError_t ensure(T** ptr, size_t* cap, size_t n) {
@@ -437,24 +515,6 @@ cudaError_t ensure(T** ptr, size_t* cap, size_t n) {
     cudaError_t e = cudaMalloc(reinterpret_cast<void**>(ptr), want * sizeof(T));
     if (e == cudaSuccess) *cap = want;
     return e;
-}
-
-bool ensure_pinned(Pinned* p, size_t n) {
-    if (p->cap >= n && p->p != nullptr) return true;
-    if (p->p) {
-        cudaFreeHost(p->p);
-        p->p = nullptr;
-        p->cap = 0;
-    }
-    const size_t want = n ? n : 1;
-    void* q = nullptr;
-    if (cudaHostAlloc(&q, want * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
-        cudaGetLastError();
-        return false;
-    }
-    p->p = reinterpret_cast<float*>(q);
-    p->cap = want;
-    return true;
 }
 
 int fail(const char* what, cudaError_t e) {
@@ -512,6 +572,14 @@ bool narrow_checked(const double* src, float* dst, size_t n) {
     return bad == 0;
 }
 
+void copy_d(double* dst, const double* src, size_t n) {
+    const int threads = host_threads();
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) num_threads(threads)
+#endif
+    for (long long i = 0; i < (long long)n; ++i) dst[i] = src[i];
+}
+
 void widen(const float* src, double* dst, size_t n) {
     const int threads = host_threads();
 #if defined(_OPENMP)
@@ -520,13 +588,95 @@ void widen(const float* src, double* dst, size_t n) {
     for (long long i = 0; i < (long long)n; ++i) dst[i] = (double)src[i];
 }
 
+// Narrow + upload the grid in chunks; returns false (caller falls back to a
+// single FP64 copy) if a value is outside the FP32 range or staging fails.
+bool upload_grid32(const double* grid, size_t nG, int nch, cudaStream_t s2) {
+    const size_t per = (nG + (size_t)nch - 1) / nch;
+    for (int i = 0; i < nch; ++i) {
+        const size_t off = (size_t)i * per;
+        if (off >= nG) break;
+        const size_t cnt = std::min(per, nG - off);
+        const int b = i & 1;
+        if (!ensure_pin_slot(b, per)) return false;
+        if (i >= 2 && cudaEventSynchronize(g_pin.ev[b]) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        if (!narrow_checked(grid + off, g_pin.buf[b], cnt)) return false;
+        if (cudaMemcpyAsync(g_buf.g32 + off, g_pin.buf[b], cnt * sizeof(float),
+                            cudaMemcpyHostToDevice, s2) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        if (cudaEventRecord(g_pin.ev[b], s2) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+    }
+    return true;
+}
+
+// Fetch the packed FP32 grid in chunks, widening chunk i-1 while chunk i is in
+// flight.
+bool download_grid32(double* out_grid, size_t nG, int nch, cudaStream_t s2) {
+    const size_t per = (nG + (size_t)nch - 1) / nch;
+    int prev = -1;
+    for (int i = 0; i < nch; ++i) {
+        const size_t off = (size_t)i * per;
+        if (off >= nG) break;
+        const size_t cnt = std::min(per, nG - off);
+        const int b = i & 1;
+        if (!ensure_pin_slot(b, per)) return false;
+        if (i >= 2 && cudaEventSynchronize(g_pin.ev[b]) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        if (cudaMemcpyAsync(g_pin.buf[b], g_buf.g32 + off, cnt * sizeof(float),
+                            cudaMemcpyDeviceToHost, s2) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        if (cudaEventRecord(g_pin.ev[b], s2) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        if (prev >= 0) {
+            const int pb = prev & 1;
+            const size_t poff = (size_t)prev * per;
+            const size_t pcnt = std::min(per, nG - poff);
+            if (cudaEventSynchronize(g_pin.ev[pb]) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            widen(g_pin.buf[pb], out_grid + poff, pcnt);
+        }
+        prev = i;
+    }
+    if (prev >= 0) {
+        const int pb = prev & 1;
+        const size_t poff = (size_t)prev * per;
+        const size_t pcnt = std::min(per, nG - poff);
+        if (cudaEventSynchronize(g_pin.ev[pb]) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        widen(g_pin.buf[pb], out_grid + poff, pcnt);
+    }
+    return true;
+}
+
 bool ensure_runtime() {
     static bool ready = false;
     if (ready) return true;
     if (g_evG == nullptr) {
-        if (cudaEventCreateWithFlags(&g_evG, cudaEventDisableTiming) != cudaSuccess ||
-            cudaEventCreateWithFlags(&g_evE, cudaEventDisableTiming) != cudaSuccess ||
-            cudaEventCreateWithFlags(&g_evO, cudaEventDisableTiming) != cudaSuccess) {
+        bool ok = cudaEventCreateWithFlags(&g_evG, cudaEventDisableTiming) == cudaSuccess &&
+                  cudaEventCreateWithFlags(&g_evE, cudaEventDisableTiming) == cudaSuccess &&
+                  cudaEventCreateWithFlags(&g_evO, cudaEventDisableTiming) == cudaSuccess;
+        for (int i = 0; ok && i < kAttnBatches; ++i) {
+            ok = cudaEventCreateWithFlags(&g_evS[i], cudaEventDisableTiming) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&g_evW[i], cudaEventDisableTiming) == cudaSuccess;
+        }
+        if (!ok) {
             cudaGetLastError();
             return false;
         }
@@ -616,31 +766,38 @@ int lf_solve(const double* P, const double* M, const double* grid, const int64_t
         LF_TRY("alloc scores", ensure(&g_buf.S, &g_buf.capS, (size_t)N * (size_t)N));
     }
 
-    const bool pinGin = ensure_pinned(&g_pinGin, nG);
-    const bool pinGout = ensure_pinned(&g_pinGout, nG);
-
-    // P and M stay FP64 (they feed the deposited energies, where a relative
-    // error would be amplified by tanh/sin); they are small next to the grid.
+    // P and M stay FP64 (a narrowing there dominates the error of the deposited
+    // energies).  P is the biggest host array we upload, so it goes through a
+    // pinned buffer: the staging copy is OpenMP-parallel and the DMA then runs
+    // asynchronously underneath the grid narrowing.
     LF_TRY("h2d M", cudaMemcpyAsync(g_buf.M, M, nM * sizeof(double),
                                     cudaMemcpyHostToDevice, s1));
-    LF_TRY("h2d P", cudaMemcpyAsync(g_buf.P, P, nP * sizeof(double),
-                                    cudaMemcpyHostToDevice, s1));
+    const bool pinP = ensure_pinned_d(&g_pinP, nP);
+    if (pinP) {
+        copy_d(g_pinP.p, P, nP);
+        LF_TRY("h2d P", cudaMemcpyAsync(g_buf.P, g_pinP.p, nP * sizeof(double),
+                                        cudaMemcpyHostToDevice, s1));
+    } else {
+        LF_TRY("h2d P", cudaMemcpyAsync(g_buf.P, P, nP * sizeof(double),
+                                        cudaMemcpyHostToDevice, s1));
+    }
     LF_TRY("h2d coords", cudaMemcpyAsync(g_buf.coords, coords,
                                          (size_t)2 * N * sizeof(int64_t),
                                          cudaMemcpyHostToDevice, s1));
 
-    // Narrow the grid while the P DMA above is in flight, then queue the bulk
-    // grid upload on the copy stream so it runs underneath the attention stage.
-    bool g32 = false;
-    if (pinGin) g32 = narrow_checked(grid, g_pinGin.p, nG);
+    // Chunked, double-buffered grid upload on the copy stream so that it runs
+    // underneath the attention stage while the host stays busy narrowing the
+    // next chunk instead of blocking on the whole transfer.
+    const int nch = grid_chunks(nG);
+    bool g32 = (nch >= 1) && ensure_pinchunks() && upload_grid32(grid, nG, nch, s2);
     if (g32) {
-        LF_TRY("h2d grid32", cudaMemcpyAsync(g_buf.g32, g_pinGin.p, nG * sizeof(float),
-                                             cudaMemcpyHostToDevice, s2));
+        LF_TRY("evG", cudaEventRecord(g_evG, s2));
     } else {
+        // Range check or staging failed: one plain FP64 transfer instead.
         LF_TRY("h2d grid", cudaMemcpyAsync(g_buf.gridA, grid, nG * sizeof(double),
                                            cudaMemcpyHostToDevice, s2));
+        LF_TRY("evG", cudaEventRecord(g_evG, s2));
     }
-    LF_TRY("evG", cudaEventRecord(g_evG, s2));
 
     // ---- Stage 1: attention energy ---------------------------------------
     if (large_attention) {
@@ -657,37 +814,69 @@ int lf_solve(const double* P, const double* M, const double* grid, const int64_t
             g_cublas, CUBLAS_OP_N, CUBLAS_OP_N, D, N, D,
             &alpha, g_buf.M, D, g_buf.P, D, &beta, g_buf.T, D));
 
-        // Row-major S = T P^T / sqrt(D) becomes column-major S^T = P T^T.
-        LF_CUBLAS_TRY("gemm scores", cublasDgemm(
-            g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, N, N, D,
-            &inv_sqrt_d, g_buf.P, D, g_buf.T, D, &beta, g_buf.S, N));
+        // The three stages below are strictly ordered within a row block, but
+        // independent across blocks, so they are pipelined: the row softmax is
+        // pure DRAM traffic and hides underneath the compute-bound GEMMs of the
+        // neighbouring block (scores -> softmax -> weighted sum per batch).
+        const int nb = (N >= 8192) ? 4 : 2;
+        const int rows = (N + nb - 1) / nb;
 
-        {
-            const size_t red_bytes = 32 * sizeof(double);
-            const int vpt = (N <= kSoftThreads) ? 1
-                          : (N <= 2 * kSoftThreads) ? 2
-                          : (N <= 4 * kSoftThreads) ? 4
-                          : (N <= 8 * kSoftThreads) ? 8 : 16;
+        // Row-major S = T P^T / sqrt(D) becomes column-major S^T = P T^T; a row
+        // batch is a contiguous block of columns of that column-major matrix.
+        for (int b = 0; b < nb; ++b) {
+            const int r0 = b * rows;
+            if (r0 >= N) break;
+            const int rn = std::min(rows, N - r0);
+            // Both the projected matrix (indexed by the row block) and the
+            // output move by r0; P spans the full reduction.
+            LF_CUBLAS_TRY("gemm scores", cublasDgemm(
+                g_cublas, CUBLAS_OP_T, CUBLAS_OP_N, N, rn, D,
+                &inv_sqrt_d, g_buf.P, D, g_buf.T + (size_t)r0 * D, D, &beta,
+                g_buf.S + (size_t)r0 * N, N));
+            LF_TRY("evS", cudaEventRecord(g_evS[b], s1));
+        }
+
+        const size_t red_bytes = 32 * sizeof(double);
+        // VPT covers the row length (the kernel touches tid + k*kSoftThreads),
+        // independent of how rows are batched.
+        const int vpt = (N <= kSoftThreads) ? 1
+                      : (N <= 2 * kSoftThreads) ? 2
+                      : (N <= 4 * kSoftThreads) ? 4
+                      : (N <= 8 * kSoftThreads) ? 8 : 16;
+        for (int b = 0; b < nb; ++b) {
+            const int r0 = b * rows;
+            if (r0 >= N) break;
+            const int rn = std::min(rows, N - r0);
+            LF_TRY("wait S", cudaStreamWaitEvent(s2, g_evS[b], 0));
+            double* Srow = g_buf.S + (size_t)r0 * N;
+            double* rsum = g_buf.row_sum + r0;
             switch (vpt) {
-                case 1: k_softmax_rows_reg<1><<<N, kSoftThreads, red_bytes, s1>>>(
-                            g_buf.S, g_buf.row_sum, N); break;
-                case 2: k_softmax_rows_reg<2><<<N, kSoftThreads, red_bytes, s1>>>(
-                            g_buf.S, g_buf.row_sum, N); break;
-                case 4: k_softmax_rows_reg<4><<<N, kSoftThreads, red_bytes, s1>>>(
-                            g_buf.S, g_buf.row_sum, N); break;
-                case 8: k_softmax_rows_reg<8><<<N, kSoftThreads, red_bytes, s1>>>(
-                            g_buf.S, g_buf.row_sum, N); break;
-                default: k_softmax_rows_reg<16><<<N, kSoftThreads, red_bytes, s1>>>(
-                            g_buf.S, g_buf.row_sum, N); break;
+                case 1: k_softmax_rows_reg<1><<<rn, kSoftThreads, red_bytes, s2>>>(
+                            Srow, rsum, N); break;
+                case 2: k_softmax_rows_reg<2><<<rn, kSoftThreads, red_bytes, s2>>>(
+                            Srow, rsum, N); break;
+                case 4: k_softmax_rows_reg<4><<<rn, kSoftThreads, red_bytes, s2>>>(
+                            Srow, rsum, N); break;
+                case 8: k_softmax_rows_reg<8><<<rn, kSoftThreads, red_bytes, s2>>>(
+                            Srow, rsum, N); break;
+                default: k_softmax_rows_reg<16><<<rn, kSoftThreads, red_bytes, s2>>>(
+                            Srow, rsum, N); break;
             }
             LF_KERNEL("kernel softmax");
+            LF_TRY("evW", cudaEventRecord(g_evW[b], s2));
         }
 
         // Reuse T as V = exp(S) P. Column-major V^T = P^T S^T.
-        LF_CUBLAS_TRY("gemm weighted", cublasDgemm(
-            g_cublas, CUBLAS_OP_N, CUBLAS_OP_N, D, N, N,
-            &alpha, g_buf.P, D, g_buf.S, N, &beta, g_buf.T, D));
-        const size_t red_bytes = 32 * sizeof(double);
+        for (int b = 0; b < nb; ++b) {
+            const int r0 = b * rows;
+            if (r0 >= N) break;
+            const int rn = std::min(rows, N - r0);
+            LF_TRY("wait W", cudaStreamWaitEvent(s1, g_evW[b], 0));
+            LF_CUBLAS_TRY("gemm weighted", cublasDgemm(
+                g_cublas, CUBLAS_OP_N, CUBLAS_OP_N, D, rn, N,
+                &alpha, g_buf.P, D, g_buf.S + (size_t)r0 * N, N, &beta,
+                g_buf.T + (size_t)r0 * D, D));
+        }
         k_finish_energy<<<N, kBlock, red_bytes, s1>>>(g_buf.T, g_buf.row_sum,
                                                       g_buf.energy, D);
         LF_KERNEL("kernel energy");
@@ -766,15 +955,18 @@ int lf_solve(const double* P, const double* M, const double* grid, const int64_t
     }
 
     // ---- outputs ----------------------------------------------------------
-    if (g32 && pinGout) {
+    if (g32) {
         k_pack_f32<<<(unsigned)((nG + 1023) / 1024), 256, 0, s1>>>(cur, g_buf.g32, nG);
         LF_KERNEL("kernel pack grid");
         LF_TRY("evO", cudaEventRecord(g_evO, s1));
         LF_TRY("wait O", cudaStreamWaitEvent(s2, g_evO, 0));
-        LF_TRY("d2h grid32", cudaMemcpyAsync(g_pinGout.p, g_buf.g32, nG * sizeof(float),
-                                            cudaMemcpyDeviceToHost, s2));
+        if (!download_grid32(out_grid, nG, nch, s2)) {
+            // Staging unavailable: overwrite with one plain FP64 transfer.
+            cudaGetLastError();
+            LF_TRY("d2h grid full", cudaMemcpyAsync(out_grid, cur, nG * sizeof(double),
+                                                    cudaMemcpyDeviceToHost, s2));
+        }
         LF_TRY("sync s2", cudaStreamSynchronize(s2));
-        widen(g_pinGout.p, out_grid, nG);
         LF_TRY("sync s1", cudaStreamSynchronize(s1));
     } else {
         LF_TRY("evO", cudaEventRecord(g_evO, s1));
