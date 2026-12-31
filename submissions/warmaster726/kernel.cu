@@ -8,10 +8,14 @@
 //              FP64 so the deposited energies are bit-comparable.
 //              The output grid is packed to FP32 on the device, DMA'ed into a
 //              pinned buffer and widened by a multi-threaded host pass.
+//              Both directions are chunked through two pinned buffers, so the
+//              host conversion of one chunk overlaps the DMA of the previous.
 //   project    T = P * M                                    (cuBLAS DGEMM)
 //   attention  small N: one block per particle row, scores in shared memory
 //              large N: cuBLAS DGEMM + register-resident row softmax
-//                (one read + one write of the N x N scores instead of three)
+//                (one read + one write of the N x N scores instead of three),
+//                pipelined over 2-4 row batches so the softmax of one batch
+//                runs on the copy stream under the GEMM of the next
 //                U_i = (sum_j e_ij P_j) / l  (cuBLAS DGEMM), energy_i = ||U_i||^2
 //   scatter    grid[r_i, c_i] += energy_i                   (warp-aggregated atomics)
 //   stencil    periodic 5-point reaction-diffusion, up to K steps per kernel
